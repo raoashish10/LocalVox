@@ -112,7 +112,7 @@ class MambaBlock(nn.Module):
         y = y * F.silu(z)
         return self.out_proj(y)
 
-    def step(self, x: torch.Tensor, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def step(self, x: torch.Tensor, h: torch.Tensor) -> "tuple[torch.Tensor, torch.Tensor]":
         """Single-step recurrent inference — O(N) memory per layer, O(1) compute per token."""
         # x: (B, d_model),  h: (B, D, N)  — the SSM hidden state
         xz = self.in_proj(x)

@@ -15,7 +15,6 @@ import os
 import time
 from typing import Annotated, TypedDict
 
-from anthropic import Anthropic
 from langgraph.graph import StateGraph, END, START
 from langgraph.graph.message import add_messages
 from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
@@ -61,6 +60,10 @@ def reason_node(state: VoiceAgentState) -> VoiceAgentState:
     if not ANTHROPIC_API_KEY:
         raise ValueError("ANTHROPIC_API_KEY not set")
 
+    try:
+        from anthropic import Anthropic
+    except ImportError:
+        raise ImportError("pip install anthropic")
     client = Anthropic(api_key=ANTHROPIC_API_KEY)
     messages = state["messages"]
 

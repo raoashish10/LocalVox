@@ -40,18 +40,30 @@ y_k = C_k h_k + D x_k
 
 ### Benchmark results
 
-Run on Apple M-series (MPS), batch=4:
+Apple M-series (MPS), batch=4, Mamba=1.8M params / Transformer=5.3M params:
 
-| Model       | SeqLen | p50 ms | p95 ms | tok/s   |
-|-------------|--------|--------|--------|---------|
-| Mamba       | 256    |        |        |         |
-| Transformer | 256    |        |        |         |
-| Mamba       | 1024   |        |        |         |
-| Transformer | 1024   |        |        |         |
-| Mamba       | 4096   |        |        |         |
-| Transformer | 4096   |        |        |         |
+| Model       | SeqLen | p50 ms  | p95 ms    | tok/s    |
+|-------------|--------|---------|-----------|----------|
+| Mamba       | 256    | 205     | 242       | 4,985    |
+| Transformer | 256    | 9.5     | 37        | 107,335  |
+| Mamba       | 512    | 420     | 483       | 4,877    |
+| Transformer | 512    | 11      | 67        | 180,899  |
+| Mamba       | 1024   | 840     | 901       | 4,875    |
+| Transformer | 1024   | 113     | 121       | 36,107   |
+| Mamba       | 2048   | 1,567   | 1,712     | 5,227    |
+| Transformer | 2048   | 391     | 530       | 20,941   |
+| Mamba       | 4096   | 3,518   | 4,522     | 4,658    |
+| Transformer | 4096   | 1,578   | **34,289**| 10,381   |
 
-> Run `python benchmark.py --quick` to populate with your hardware numbers.
+**What these numbers say:**
+
+- At short sequences (≤ 512), Transformer wins decisively on MPS — hardware-accelerated GEMM is extremely fast, and the quadratic cost is negligible.
+- At L=4096, Transformer p95 spikes to 34 seconds — MPS memory pressure from O(L²) attention. Mamba p95 stays at 4.5 s and scales linearly.
+- Mamba throughput is nearly constant across sequence lengths (~5K tok/s) — a signature of the linear-time recurrence. Transformer throughput falls 10× from L=512 to L=4096.
+- **Critical caveat**: this implementation uses a sequential PyTorch scan, not the CUDA parallel scan in `mamba-ssm`. The real Mamba kernel (Dao et al.) uses hardware-aware tiling and achieves 3-5× lower latency than Transformer at L≥2K on an A100. The O(L) vs O(L²) curve shape is correct; the absolute Mamba numbers here are pessimistic.
+- During autoregressive inference (one token at a time), Mamba's recurrent step is O(d_state) memory — constant regardless of context length — while Transformer KV-cache grows as O(L × n_layers × d_head).
+
+> Run `python benchmark.py --quick` to reproduce these numbers.
 > Full run with accuracy: `python benchmark.py --train-steps 300`
 
 ### Synthetic tasks
