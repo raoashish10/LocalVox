@@ -1,156 +1,134 @@
 """
-Text-to-speech via Cartesia's streaming TTS API.
+Text-to-speech via Kokoro (local, runs on MPS/CPU).
 
-Cartesia streams audio chunks as they are synthesized, allowing the first
-audio chunk to arrive before the full sentence is generated — critical for
-sub-500 ms perceived latency.
+Supports true streaming — yields PCM chunks as Kokoro generates them
+so the first audio plays before synthesis is complete.
+Accepts a threading.Event stop_event for mid-sentence interruption.
 
 Requires:
-    pip install cartesia sounddevice
-    export CARTESIA_API_KEY=your_key_here
+    pip install kokoro soundfile
 """
 
-import asyncio
 import io
 import logging
-import os
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from typing import Generator
+
+import numpy as np
 
 log = logging.getLogger(__name__)
 
-CARTESIA_API_KEY = os.environ.get("CARTESIA_API_KEY", "")
-DEFAULT_VOICE_ID = "a0e99841-438c-4a64-b679-ae501e7d6091"   # "Barbershop Man" — change freely
-DEFAULT_MODEL = "sonic-2"
-DEFAULT_SAMPLE_RATE = 44100
-DEFAULT_ENCODING = "pcm_f32le"
+SAMPLE_RATE = 24000   # Kokoro native output rate
+
+KOKORO_VOICES = [
+    "af_heart",
+    "am_michael",
+    "bf_emma",
+    "bm_george",
+    "af_nova",
+    "am_liam",
+    "af_bella",
+    "bm_lewis",
+]
+
+_pipeline = None
+_pipeline_lock = threading.Lock()
+
+
+def _get_pipeline():
+    global _pipeline
+    if _pipeline is None:
+        with _pipeline_lock:
+            if _pipeline is None:
+                from kokoro import KPipeline
+                log.info("Loading Kokoro TTS model…")
+                t0 = time.perf_counter()
+                _pipeline = KPipeline(lang_code="a")
+                log.info(f"Kokoro loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
+    return _pipeline
 
 
 @dataclass
 class TTSLatency:
     text_len: int
-    ttfa_ms: float    # time-to-first-audio-chunk
+    ttfa_ms: float
     total_ms: float
-    chunks: int
-    bytes_generated: int
 
 
 @dataclass
 class TTSResult:
     audio_bytes: bytes
     sample_rate: int
-    encoding: str
     latency: TTSLatency
 
 
-class CartesiaTTS:
-    """Streaming TTS client wrapping Cartesia's SDK."""
+class KokoroTTS:
+    def __init__(self, voice: str = "af_heart", speed: float = 1.0):
+        self.voice = voice
+        self.speed = speed
 
-    def __init__(self, api_key: str = CARTESIA_API_KEY,
-                 voice_id: str = DEFAULT_VOICE_ID,
-                 model: str = DEFAULT_MODEL):
-        if not api_key:
-            raise ValueError("CARTESIA_API_KEY environment variable not set")
-        try:
-            from cartesia import Cartesia
-            self._client = Cartesia(api_key=api_key)
-        except ImportError:
-            raise ImportError("pip install cartesia")
-        self.voice_id = voice_id
-        self.model = model
+    def stream(self, text: str,
+               stop_event: threading.Event | None = None) -> Generator[bytes, None, None]:
+        """
+        Yield raw float32 PCM chunks (bytes) as Kokoro generates them.
+        Stops early if stop_event is set — enables mid-sentence interruption.
+        """
+        pipe = _get_pipeline()
+        t0 = time.perf_counter()
+        first = True
 
-    def synthesize(self, text: str, sample_rate: int = DEFAULT_SAMPLE_RATE) -> TTSResult:
-        """
-        Synthesize text to audio, streaming chunks internally and collecting them.
-        Returns the full audio once complete, with latency breakdown.
-        """
-        t_start = time.perf_counter()
+        for result in pipe(text, voice=self.voice, speed=self.speed):
+            if stop_event and stop_event.is_set():
+                log.info(f"[{self.voice}] TTS interrupted")
+                return
+
+            audio: np.ndarray = result.output.audio.numpy().astype(np.float32)
+
+            if first:
+                ttfa = (time.perf_counter() - t0) * 1000
+                log.info(f"[{self.voice}] TTFA {ttfa:.0f}ms")
+                first = False
+
+            yield audio.tobytes()   # raw float32 PCM
+
+    def synthesize(self, text: str,
+                   stop_event: threading.Event | None = None) -> TTSResult:
+        """Collect all chunks — convenience wrapper used by pipeline.py."""
+        t0 = time.perf_counter()
         ttfa_ms = None
         chunks = []
-        total_bytes = 0
 
-        stream = self._client.tts.sse(
-            model_id=self.model,
-            transcript=text,
-            voice={"id": self.voice_id, "experimental_controls": {"speed": "normal"}},
-            output_format={
-                "container": "raw",
-                "encoding": DEFAULT_ENCODING,
-                "sample_rate": sample_rate,
-            },
-            stream=True,
+        for i, chunk in enumerate(self.stream(text, stop_event)):
+            if ttfa_ms is None:
+                ttfa_ms = (time.perf_counter() - t0) * 1000
+            chunks.append(np.frombuffer(chunk, dtype=np.float32))
+
+        total_ms = (time.perf_counter() - t0) * 1000
+        audio = np.concatenate(chunks) if chunks else np.zeros(1, dtype=np.float32)
+
+        import soundfile as sf
+        buf = io.BytesIO()
+        sf.write(buf, audio, SAMPLE_RATE, format="WAV", subtype="FLOAT")
+
+        return TTSResult(
+            audio_bytes=buf.getvalue(),
+            sample_rate=SAMPLE_RATE,
+            latency=TTSLatency(len(text), round(ttfa_ms or 0, 2), round(total_ms, 2)),
         )
 
-        for event in stream:
-            if hasattr(event, "audio") and event.audio:
-                if ttfa_ms is None:
-                    ttfa_ms = (time.perf_counter() - t_start) * 1000
-                chunks.append(event.audio)
-                total_bytes += len(event.audio)
 
-        total_ms = (time.perf_counter() - t_start) * 1000
-        audio = b"".join(chunks)
-
-        latency = TTSLatency(
-            text_len=len(text),
-            ttfa_ms=round(ttfa_ms or 0, 2),
-            total_ms=round(total_ms, 2),
-            chunks=len(chunks),
-            bytes_generated=total_bytes,
-        )
-        log.info(f"TTS: '{text[:50]}…'  |  ttfa={latency.ttfa_ms:.0f}ms  total={latency.total_ms:.0f}ms  "
-                 f"{total_bytes/1024:.1f} KB")
-        return TTSResult(audio, sample_rate, DEFAULT_ENCODING, latency)
-
-    async def synthesize_stream(self, text: str,
-                                sample_rate: int = DEFAULT_SAMPLE_RATE):
-        """
-        Async generator: yield audio chunks as they arrive from Cartesia.
-        Use this for real-time playback — don't wait for the full synthesis.
-        """
-        t_start = time.perf_counter()
-        loop = asyncio.get_event_loop()
-
-        def _iter():
-            return self._client.tts.sse(
-                model_id=self.model,
-                transcript=text,
-                voice={"id": self.voice_id},
-                output_format={
-                    "container": "raw",
-                    "encoding": DEFAULT_ENCODING,
-                    "sample_rate": sample_rate,
-                },
-                stream=True,
-            )
-
-        first = True
-        for event in await loop.run_in_executor(None, _iter):
-            if hasattr(event, "audio") and event.audio:
-                if first:
-                    ttfa = (time.perf_counter() - t_start) * 1000
-                    log.debug(f"TTS first chunk: {ttfa:.0f} ms")
-                    first = False
-                yield event.audio
-
-
-def play_audio(audio_bytes: bytes, sample_rate: int = DEFAULT_SAMPLE_RATE,
-               encoding: str = DEFAULT_ENCODING):
-    """Play raw PCM audio. Requires sounddevice + numpy."""
-    import numpy as np
+def play_audio(audio_bytes: bytes, sample_rate: int = SAMPLE_RATE):
     import sounddevice as sd
-
-    audio = np.frombuffer(audio_bytes, dtype=np.float32)
-    sd.play(audio, samplerate=sample_rate, blocking=True)
-
-
-def save_audio(audio_bytes: bytes, path: str,
-               sample_rate: int = DEFAULT_SAMPLE_RATE,
-               encoding: str = DEFAULT_ENCODING):
-    """Save raw PCM to WAV. Requires soundfile."""
-    import numpy as np
     import soundfile as sf
+    buf = io.BytesIO(audio_bytes)
+    audio, sr = sf.read(buf, dtype="float32")
+    sd.play(audio, samplerate=sr, blocking=True)
 
-    audio = np.frombuffer(audio_bytes, dtype=np.float32)
-    sf.write(path, audio, sample_rate)
-    log.info(f"Saved audio → {path}  ({len(audio_bytes)/1024:.1f} KB)")
+
+def save_audio(audio_bytes: bytes, path: str, sample_rate: int = SAMPLE_RATE):
+    import soundfile as sf
+    buf = io.BytesIO(audio_bytes)
+    audio, sr = sf.read(buf, dtype="float32")
+    sf.write(path, audio, sr)

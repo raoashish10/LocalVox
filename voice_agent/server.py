@@ -1,7 +1,19 @@
 """
 FastAPI server exposing:
-  POST /session/start  — parse user text, spin up agents, return session spec
-  WS   /session/{id}/stream — stream TurnEvents as JSON + binary audio
+  POST /session/start         — parse agent definitions, return session spec
+  WS   /session/{id}/stream  — bidirectional: client sends prompts, server streams events
+
+Client → server messages (JSON):
+  {"type": "prompt", "text": "..."}
+
+Server → client messages (JSON):
+  {"type": "routing",     "agent_id", "agent_name", "reason"}
+  {"type": "turn_start",  "agent_id", "agent_name"}
+  {"type": "turn_text",   "agent_id", "agent_name", "text", "latency_ms"}
+  {"type": "audio_chunk", "agent_id", "audio": "<base64>", "ttfa_ms"}
+  {"type": "audio_end",   "agent_id"}
+  {"type": "no_match",    "message"}
+  {"type": "error",       "message"}
 
 Run with:
   uvicorn server:app --reload --port 8000
@@ -10,10 +22,8 @@ Run with:
 from __future__ import annotations
 import asyncio
 import base64
-import json
 import logging
 import uuid
-from typing import Any
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,32 +37,22 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger(__name__)
 
 app = FastAPI(title="Voice Agent Platform")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# In-memory session store: session_id → MultiAgentSession
 _sessions: dict[str, MultiAgentSession] = {}
-_session_specs: dict[str, dict] = {}
 
 
 class StartRequest(BaseModel):
-    text: str   # free-form user input describing the agents + topic
+    text: str
 
 
 class StartResponse(BaseModel):
     session_id: str
     agents: list[dict]
-    topic: str
 
 
 @app.post("/session/start", response_model=StartResponse)
 async def start_session(req: StartRequest):
-    """Parse user intent and create a session. Returns session spec for the UI."""
     try:
         spec = parse_session(req.text)
     except Exception as e:
@@ -60,26 +60,14 @@ async def start_session(req: StartRequest):
 
     agents = create_agents(spec["agents"])
     session_id = str(uuid.uuid4())[:8]
-    session = MultiAgentSession(agents=agents, topic=spec["topic"])
-    _sessions[session_id] = session
-    _session_specs[session_id] = spec
+    _sessions[session_id] = MultiAgentSession(agents=agents)
 
-    log.info(f"Session {session_id} created: {[a.name for a in agents]} on '{spec['topic']}'")
-
-    return StartResponse(
-        session_id=session_id,
-        agents=[_agent_dict(a) for a in agents],
-        topic=spec["topic"],
-    )
+    log.info(f"Session {session_id}: {[a.name for a in agents]}")
+    return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents])
 
 
 @app.websocket("/session/{session_id}/stream")
 async def stream_session(websocket: WebSocket, session_id: str):
-    """
-    Stream TurnEvents to the frontend over WebSocket.
-    Text events → JSON messages
-    Audio chunks → JSON with base64-encoded audio data
-    """
     await websocket.accept()
 
     session = _sessions.get(session_id)
@@ -90,48 +78,55 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
     async def on_event(event: TurnEvent):
         try:
-            if event.kind == "turn_start":
+            if event.kind == "routing":
+                await websocket.send_json({
+                    "type": "routing",
+                    "agent_id": event.agent.agent_id,
+                    "agent_name": event.agent.name,
+                    "reason": event.routing_reason,
+                })
+            elif event.kind == "turn_start":
                 await websocket.send_json({
                     "type": "turn_start",
                     "agent_id": event.agent.agent_id,
                     "agent_name": event.agent.name,
-                    "turn": event.turn,
                 })
-
             elif event.kind == "turn_text":
                 await websocket.send_json({
                     "type": "turn_text",
                     "agent_id": event.agent.agent_id,
                     "agent_name": event.agent.name,
-                    "turn": event.turn,
                     "text": event.text,
                     "latency_ms": event.latency_ms,
                 })
-
             elif event.kind == "audio_chunk":
                 await websocket.send_json({
                     "type": "audio_chunk",
                     "agent_id": event.agent.agent_id,
-                    "turn": event.turn,
                     "audio": base64.b64encode(event.audio).decode(),
                     "ttfa_ms": event.latency_ms,
                 })
-
             elif event.kind == "audio_end":
                 await websocket.send_json({
                     "type": "audio_end",
                     "agent_id": event.agent.agent_id,
-                    "turn": event.turn,
                 })
-
-            elif event.kind == "session_end":
-                await websocket.send_json({"type": "session_end"})
-
+            elif event.kind == "no_match":
+                await websocket.send_json({"type": "no_match", "message": event.text})
         except Exception as e:
             log.error(f"WebSocket send error: {e}")
 
     try:
-        await session.run(on_event)
+        while True:
+            data = await websocket.receive_json()
+            if data.get("type") == "prompt":
+                prompt = data.get("text", "").strip()
+                if prompt:
+                    await session.handle_prompt(prompt, on_event)
+            elif data.get("type") == "set_voice":
+                session.update_voice(data.get("agent_id", ""), data.get("voice", ""))
+            elif data.get("type") == "interrupt":
+                session.interrupt()
     except WebSocketDisconnect:
         log.info(f"Session {session_id} disconnected")
     except Exception as e:
@@ -142,11 +137,6 @@ async def stream_session(websocket: WebSocket, session_id: str):
             pass
     finally:
         _sessions.pop(session_id, None)
-        _session_specs.pop(session_id, None)
-        try:
-            await websocket.close()
-        except Exception:
-            pass
 
 
 def _agent_dict(a: AgentConfig) -> dict:
