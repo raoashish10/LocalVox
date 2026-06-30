@@ -2,8 +2,8 @@
 Config-driven LangGraph reasoning node for a single voice agent.
 
 Each agent instance is constructed with an AgentConfig and maintains
-its own conversation state. The graph is minimal: one reasoning node
-that replies to the shared conversation thread.
+its own conversation state. Shared memory context is injected per-invoke
+so all agents build on the same accumulated facts.
 """
 
 import logging
@@ -24,6 +24,7 @@ CLAUDE_MODEL = "claude-haiku-4-5-20251001"
 
 class AgentState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
+    memory_context: str   # injected shared memory block
     response_text: str
     latency_ms: float
 
@@ -46,11 +47,20 @@ def build_agent(config: AgentConfig):
             elif isinstance(m, AIMessage):
                 anthropic_msgs.append({"role": "assistant", "content": m.content})
 
+        memory_block = state.get("memory_context", "")
+        system = (
+            config.persona
+            + memory_block
+            + "\n\nIMPORTANT: You are speaking aloud. Never use markdown, bullet points, "
+            "asterisks, headers, or lists. Speak in natural, flowing sentences only. "
+            "Keep responses to 1 sentence max. Be direct, punchy, no filler phrases."
+        )
+
         t0 = time.perf_counter()
         resp = client.messages.create(
             model=CLAUDE_MODEL,
-            max_tokens=256,
-            system=config.persona,
+            max_tokens=100,
+            system=system,
             messages=anthropic_msgs,
         )
         latency_ms = (time.perf_counter() - t0) * 1000

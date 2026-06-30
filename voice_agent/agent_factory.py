@@ -1,21 +1,21 @@
 """
 AgentConfig dataclass and factory for spinning up named voice agents.
-Each agent gets a unique Cartesia voice from the pool.
+Each agent gets a unique Kokoro voice from the pool.
 """
 
 from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 
-# Cartesia voice pool — distinct voices for multi-agent conversations.
-# Swap IDs freely from https://play.cartesia.ai/voices
+# Kokoro voice pool — local TTS, no API key needed
+# af_* = American female, am_* = American male, bf_* = British female, bm_* = British male
 VOICE_POOL = [
-    {"id": "a0e99841-438c-4a64-b679-ae501e7d6091", "label": "Barbershop Man"},
-    {"id": "79a125e8-cd45-4c13-8a67-188112f4dd22", "label": "British Lady"},
-    {"id": "b7d50908-b17c-442d-ad8d-810c63997f86", "label": "California Girl"},
-    {"id": "f114a467-c40a-4db8-bc26-764bd063e1a5", "label": "Classy British Man"},
-    {"id": "41534e16-2966-4c6b-9670-111411def906", "label": "Southern Man"},
-    {"id": "c45bc5ec-dc68-4feb-8829-6ac3fd36474d", "label": "Midwestern Woman"},
+    {"id": "af_heart",   "label": "Heart"},
+    {"id": "am_michael", "label": "Michael"},
+    {"id": "bf_emma",    "label": "Emma"},
+    {"id": "bm_george",  "label": "George"},
+    {"id": "af_nova",    "label": "Nova"},
+    {"id": "am_liam",    "label": "Liam"},
 ]
 
 AGENT_COLORS = ["#6366f1", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#ec4899"]
@@ -32,10 +32,6 @@ class AgentConfig:
 
 
 def create_agents(definitions: list[dict]) -> list[AgentConfig]:
-    """
-    Build AgentConfig list from orchestrator-parsed definitions.
-    definitions: [{"name": "Skeptic", "persona": "You are a..."}, ...]
-    """
     agents = []
     for i, defn in enumerate(definitions):
         voice = VOICE_POOL[i % len(VOICE_POOL)]
