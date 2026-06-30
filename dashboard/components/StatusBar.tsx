@@ -1,12 +1,13 @@
 "use client";
 
-type State = "idle" | "starting" | "ready" | "thinking" | "speaking" | "error";
+type State = "defining" | "idle" | "starting" | "ready" | "thinking" | "speaking" | "error";
 
 type Props = {
   state: State;
 };
 
 const STATE_LABELS: Record<State, string> = {
+  defining: "Defining",
   idle: "Ready",
   starting: "Spinning up…",
   ready: "Listening",
@@ -16,6 +17,7 @@ const STATE_LABELS: Record<State, string> = {
 };
 
 const STATE_COLORS: Record<State, string> = {
+  defining: "bg-gray-600",
   idle: "bg-gray-600",
   starting: "bg-yellow-500 animate-pulse",
   ready: "bg-green-500",

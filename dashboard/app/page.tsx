@@ -6,6 +6,7 @@ import MessageFeed from "@/components/MessageFeed";
 import SessionInput from "@/components/SessionInput";
 import PromptInput from "@/components/PromptInput";
 import StatusBar from "@/components/StatusBar";
+import Sidebar from "@/components/Sidebar";
 
 export type Agent = {
   agent_id: string;
@@ -27,118 +28,147 @@ export type Message = {
   isUser?: boolean;
 };
 
-type SessionState = "idle" | "starting" | "ready" | "thinking" | "speaking" | "error";
+export type SessionState = "defining" | "starting" | "ready" | "thinking" | "speaking" | "error";
+
+export type SessionEntry = {
+  id: string;
+  name: string;
+  agentDefs: string;       // original text used to define agents
+  agents: Agent[];
+  messages: Message[];
+  state: SessionState;
+  backendId: string | null; // backend session_id
+  error: string;
+  activeAgentId: string | null;
+};
 
 const API = "http://localhost:8000";
+let _counter = 0;
+const uid = () => `s${++_counter}`;
+
+function makeSession(name: string, agentDefs: string): SessionEntry {
+  return {
+    id: uid(),
+    name,
+    agentDefs,
+    agents: [],
+    messages: [],
+    state: "defining",
+    backendId: null,
+    error: "",
+    activeAgentId: null,
+  };
+}
 
 export default function Home() {
-  const [sessionState, setSessionState] = useState<SessionState>("idle");
-  const [agents, setAgents] = useState<Agent[]>([]);
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [activeAgentId, setActiveAgentId] = useState<string | null>(null);
-  const [error, setError] = useState("");
+  const [sessions, setSessions] = useState<SessionEntry[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  // "new" means the creation form is open for a brand-new session not yet in the list
+  const [creating, setCreating] = useState(false);
 
-  const agentMapRef = useRef<Record<string, Agent>>({});
-  const wsRef = useRef<WebSocket | null>(null);
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const nextPlayTimeRef = useRef(0);
+  // Per-session refs — keyed by session id
+  const wsRefs = useRef<Record<string, WebSocket>>({});
+  const audioCtxRefs = useRef<Record<string, AudioContext | null>>({});
+  const nextPlayTimeRefs = useRef<Record<string, number>>({});
   const msgCounterRef = useRef(0);
-  const pendingReasonRef = useRef("");
-  const pendingMsgRef = useRef<Record<string, Message>>({});  // buffered until first audio chunk
+  const pendingReasonRefs = useRef<Record<string, string>>({});
+  const pendingMsgRefs = useRef<Record<string, Record<string, Message>>>({});
+  const agentMapRefs = useRef<Record<string, Record<string, Agent>>>({});
 
-  const getAudioCtx = useCallback(() => {
-    if (!audioCtxRef.current) {
-      audioCtxRef.current = new AudioContext({ sampleRate: 24000 });
-    }
-    return audioCtxRef.current;
+  // ── helpers scoped to a session id ──────────────────────────────────────
+
+  const updateSession = useCallback((id: string, patch: Partial<SessionEntry>) => {
+    setSessions((prev) => prev.map((s) => s.id === id ? { ...s, ...patch } : s));
   }, []);
 
-  const stopAudio = useCallback(() => {
-    // Close current AudioContext to immediately silence all scheduled audio
-    if (audioCtxRef.current) {
-      audioCtxRef.current.close().catch(() => {});
-      audioCtxRef.current = null;
+  const getAudioCtx = useCallback((id: string) => {
+    if (!audioCtxRefs.current[id]) {
+      audioCtxRefs.current[id] = new AudioContext({ sampleRate: 24000 });
     }
-    nextPlayTimeRef.current = 0;
+    return audioCtxRefs.current[id]!;
   }, []);
 
-  const enqueueAudio = useCallback((pcmBytes: Uint8Array) => {
-    // PCM float32 streaming — schedule each chunk to play after the previous
-    const ctx = getAudioCtx();
+  const stopAudio = useCallback((id: string) => {
+    const ctx = audioCtxRefs.current[id];
+    if (ctx) { ctx.close().catch(() => {}); audioCtxRefs.current[id] = null; }
+    nextPlayTimeRefs.current[id] = 0;
+  }, []);
+
+  const enqueueAudio = useCallback((id: string, pcmBytes: Uint8Array) => {
+    const ctx = getAudioCtx(id);
     const floats = new Float32Array(pcmBytes.buffer as ArrayBuffer, pcmBytes.byteOffset, pcmBytes.byteLength / 4);
     const buf = ctx.createBuffer(1, floats.length, 24000);
     buf.copyToChannel(floats, 0);
     const now = ctx.currentTime;
-    if (nextPlayTimeRef.current < now) nextPlayTimeRef.current = now;
+    if ((nextPlayTimeRefs.current[id] ?? 0) < now) nextPlayTimeRefs.current[id] = now;
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(ctx.destination);
-    src.start(nextPlayTimeRef.current);
-    nextPlayTimeRef.current += buf.duration;
+    src.start(nextPlayTimeRefs.current[id]);
+    nextPlayTimeRefs.current[id] += buf.duration;
   }, [getAudioCtx]);
 
-  const sendInterrupt = useCallback(() => {
-    stopAudio();
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "interrupt" }));
+  const sendInterrupt = useCallback((id: string) => {
+    stopAudio(id);
+    const ws = wsRefs.current[id];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "interrupt" }));
     }
   }, [stopAudio]);
 
-  const startSession = useCallback(async (userText: string) => {
-    setSessionState("starting");
-    setAgents([]);
-    setMessages([]);
-    setError("");
-    setActiveAgentId(null);
-    if (wsRef.current) {
-      wsRef.current.onmessage = null;  // prevent old handler firing
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-    stopAudio();
-    pendingReasonRef.current = "";
-    pendingMsgRef.current = {};
+  // ── launch a session (POST /session/start + open WS) ────────────────────
+
+  const launchSession = useCallback(async (session: SessionEntry) => {
+    updateSession(session.id, { state: "starting", error: "" });
+
+    // tear down any existing WS for this session
+    const existing = wsRefs.current[session.id];
+    if (existing) { existing.onmessage = null; existing.close(); }
+    stopAudio(session.id);
+    pendingReasonRefs.current[session.id] = "";
+    pendingMsgRefs.current[session.id] = {};
 
     try {
       const res = await fetch(`${API}/session/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: userText }),
+        body: JSON.stringify({ text: session.agentDefs }),
       });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
 
       const agentMap: Record<string, Agent> = {};
       data.agents.forEach((a: Agent) => { agentMap[a.agent_id] = a; });
-      agentMapRef.current = agentMap;
-      setAgents(data.agents);
+      agentMapRefs.current[session.id] = agentMap;
+
+      updateSession(session.id, { agents: data.agents, backendId: data.session_id });
 
       const ws = new WebSocket(`ws://localhost:8000/session/${data.session_id}/stream`);
-      wsRef.current = ws;
+      wsRefs.current[session.id] = ws;
 
-      ws.onopen = () => setSessionState("ready");
+      ws.onopen = () => updateSession(session.id, { state: "ready" });
 
       ws.onmessage = (evt) => {
         const msg = JSON.parse(evt.data);
+        const sid = session.id;
 
         if (msg.type === "routing") {
-          pendingReasonRef.current = msg.reason;
-          setSessionState("thinking");
+          pendingReasonRefs.current[sid] = msg.reason;
+          updateSession(sid, { state: "thinking" });
         }
 
         if (msg.type === "turn_start") {
-          setActiveAgentId(msg.agent_id);
-          setSessionState("speaking");
+          updateSession(sid, { activeAgentId: msg.agent_id, state: "speaking" });
         }
 
         if (msg.type === "turn_text") {
-          const agent = agentMapRef.current[msg.agent_id];
-          const id = `msg-${++msgCounterRef.current}`;
-          const reason = pendingReasonRef.current;
-          pendingReasonRef.current = "";
-          // Buffer — show only when first audio chunk arrives
-          pendingMsgRef.current[msg.agent_id] = {
-            id,
+          const agent = agentMapRefs.current[sid]?.[msg.agent_id];
+          const msgId = `msg-${++msgCounterRef.current}`;
+          const reason = pendingReasonRefs.current[sid] ?? "";
+          pendingReasonRefs.current[sid] = "";
+          if (!pendingMsgRefs.current[sid]) pendingMsgRefs.current[sid] = {};
+          pendingMsgRefs.current[sid][msg.agent_id] = {
+            id: msgId,
             agent_id: msg.agent_id,
             agent_name: msg.agent_name,
             color: agent?.color ?? "#6366f1",
@@ -149,119 +179,208 @@ export default function Home() {
         }
 
         if (msg.type === "audio_chunk") {
-          // Flush buffered message on first chunk
-          const buffered = pendingMsgRef.current[msg.agent_id];
+          const buffered = pendingMsgRefs.current[sid]?.[msg.agent_id];
           if (buffered) {
-            setMessages((prev) => [...prev, buffered]);
-            delete pendingMsgRef.current[msg.agent_id];
+            setSessions((prev) => prev.map((s) =>
+              s.id === sid ? { ...s, messages: [...s.messages, buffered] } : s
+            ));
+            delete pendingMsgRefs.current[sid][msg.agent_id];
           }
           const raw = atob(msg.audio);
           const bytes = new Uint8Array(raw.length);
           for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-          enqueueAudio(bytes);
+          enqueueAudio(sid, bytes);
         }
 
         if (msg.type === "audio_end") {
-          setActiveAgentId(null);
-          setSessionState("ready");
+          updateSession(sid, { activeAgentId: null, state: "ready" });
         }
 
         if (msg.type === "interrupted") {
-          setActiveAgentId(null);
-          setSessionState("ready");
+          updateSession(sid, { activeAgentId: null, state: "ready" });
         }
 
         if (msg.type === "no_match") {
-          setSessionState("ready");
+          updateSession(sid, { state: "ready" });
         }
 
         if (msg.type === "error") {
-          setError(msg.message);
-          setSessionState("error");
+          updateSession(sid, { error: msg.message, state: "error" });
         }
       };
 
       ws.onerror = () => {
-        setError("WebSocket connection failed. Is the server running?");
-        setSessionState("error");
+        updateSession(session.id, {
+          error: "WebSocket connection failed. Is the server running?",
+          state: "error",
+        });
       };
 
     } catch (e: unknown) {
-      setError(e instanceof Error ? e.message : "Unknown error");
-      setSessionState("error");
+      updateSession(session.id, {
+        error: e instanceof Error ? e.message : "Unknown error",
+        state: "error",
+      });
     }
-  }, [enqueueAudio]);
+  }, [updateSession, stopAudio, enqueueAudio]);
 
-  const changeVoice = useCallback((agentId: string, voice: string) => {
-    // Update local agent state for the dropdown to reflect immediately
-    setAgents((prev) => prev.map((a) =>
-      a.agent_id === agentId ? { ...a, voice_id: voice } : a
+  // ── creation flow ────────────────────────────────────────────────────────
+
+  const handleCreate = useCallback(async (agentDefs: string) => {
+    // derive a short name from the first line of the definition
+    const firstLine = agentDefs.split("\n")[0].slice(0, 32) || "Session";
+    const session = makeSession(firstLine, agentDefs);
+    setSessions((prev) => [...prev, session]);
+    setActiveId(session.id);
+    setCreating(false);
+    await launchSession(session);
+  }, [launchSession]);
+
+  // ── per-session actions ──────────────────────────────────────────────────
+
+  const changeVoice = useCallback((sessionId: string, agentId: string, voice: string) => {
+    setSessions((prev) => prev.map((s) =>
+      s.id === sessionId
+        ? { ...s, agents: s.agents.map((a) => a.agent_id === agentId ? { ...a, voice_id: voice } : a) }
+        : s
     ));
-    // Notify backend — takes effect on next response
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "set_voice", agent_id: agentId, voice }));
+    const ws = wsRefs.current[sessionId];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "set_voice", agent_id: agentId, voice }));
     }
   }, []);
 
-  const sendPrompt = useCallback((text: string) => {
-    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
-    setSessionState("thinking");
-    const id = `msg-${++msgCounterRef.current}`;
-    setMessages((prev) => [...prev, {
-      id,
-      agent_id: "user",
-      agent_name: "You",
-      color: "#6b7280",
-      text,
-      latency_ms: 0,
-      routing_reason: "",
-      isUser: true,
-    }]);
-    wsRef.current.send(JSON.stringify({ type: "prompt", text }));
+  const sendPrompt = useCallback((sessionId: string, text: string) => {
+    const ws = wsRefs.current[sessionId];
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const msgId = `msg-${++msgCounterRef.current}`;
+    setSessions((prev) => prev.map((s) =>
+      s.id === sessionId
+        ? { ...s, state: "thinking", messages: [...s.messages, {
+            id: msgId, agent_id: "user", agent_name: "You",
+            color: "#6b7280", text, latency_ms: 0, routing_reason: "", isUser: true,
+          }]}
+        : s
+    ));
+    ws.send(JSON.stringify({ type: "prompt", text }));
   }, []);
 
-  const isReady = sessionState === "ready";
+  // ── derived ──────────────────────────────────────────────────────────────
+
+  const active = sessions.find((s) => s.id === activeId) ?? null;
+  const isReady = active?.state === "ready";
 
   return (
-    <main className="min-h-screen bg-gray-950 text-gray-100 flex flex-col">
-      <header className="border-b border-gray-800 px-6 py-4 flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">Voice Agent Platform</h1>
-          <p className="text-xs text-gray-500 mt-0.5">Spin up agents. Let them talk.</p>
-        </div>
-        <StatusBar state={sessionState} />
-      </header>
+    <div className="flex h-screen bg-gray-950 text-gray-100 overflow-hidden">
+      <Sidebar
+        sessions={sessions}
+        activeId={activeId}
+        onSelect={(id) => { setActiveId(id); setCreating(false); }}
+        onNew={() => { setCreating(true); setActiveId(null); }}
+      />
 
-      <div className="px-6 py-5 border-b border-gray-800">
-        <p className="text-xs font-medium text-gray-500 uppercase tracking-wider mb-3">
-          {agents.length > 0 ? "Agents" : "1 — Define your agents"}
-        </p>
-        {agents.length === 0 ? (
-          <SessionInput onSubmit={startSession} disabled={sessionState === "starting"} />
-        ) : (
-          <div className="flex flex-wrap gap-3">
-            {agents.map((a) => (
-              <AgentCard key={a.agent_id} agent={a} isActive={activeAgentId === a.agent_id} onVoiceChange={changeVoice} />
-            ))}
+      {/* Main panel */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top bar */}
+        <header className="shrink-0 border-b border-gray-800 px-6 py-3 flex items-center justify-between">
+          <div>
+            {active ? (
+              <>
+                <h1 className="text-base font-semibold tracking-tight">{active.name}</h1>
+                <p className="text-xs text-gray-500">{active.agents.length} agent{active.agents.length !== 1 ? "s" : ""}</p>
+              </>
+            ) : (
+              <h1 className="text-base font-semibold tracking-tight text-gray-500">
+                {creating ? "New session" : "Voice Agent Platform"}
+              </h1>
+            )}
+          </div>
+          {active && <StatusBar state={active.state} />}
+        </header>
+
+        {/* Body */}
+        {creating && (
+          <div className="flex-1 flex items-start justify-center pt-16 px-8 overflow-y-auto">
+            <div className="w-full max-w-2xl">
+              <p className="text-xs font-medium text-gray-500 uppercase tracking-wider mb-3">
+                Define your agents
+              </p>
+              <SessionInput onSubmit={handleCreate} disabled={false} />
+            </div>
           </div>
         )}
+
+        {!creating && !active && (
+          <div className="flex-1 flex flex-col items-center justify-center gap-4 text-center px-8">
+            <div className="w-12 h-12 rounded-2xl bg-gray-800 flex items-center justify-center">
+              <AgentIcon />
+            </div>
+            <div>
+              <p className="text-sm font-medium text-gray-300">No session selected</p>
+              <p className="text-xs text-gray-600 mt-1">Create a session to spin up your agents.</p>
+            </div>
+            <button
+              onClick={() => setCreating(true)}
+              className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold transition-colors"
+            >
+              New session
+            </button>
+          </div>
+        )}
+
+        {active && (
+          <>
+            {/* Agent cards */}
+            {active.agents.length > 0 && (
+              <div className="shrink-0 px-6 py-4 border-b border-gray-800 flex flex-wrap gap-3">
+                {active.agents.map((a) => (
+                  <AgentCard
+                    key={a.agent_id}
+                    agent={a}
+                    isActive={active.activeAgentId === a.agent_id}
+                    onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
+                  />
+                ))}
+              </div>
+            )}
+
+            {active.error && (
+              <div className="mx-6 mt-4 px-4 py-3 bg-red-950 border border-red-800 rounded-lg text-red-300 text-sm shrink-0">
+                {active.error}
+              </div>
+            )}
+
+            {active.state === "starting" && (
+              <div className="px-6 py-4 text-xs text-gray-500 shrink-0">Starting session…</div>
+            )}
+
+            {/* Messages */}
+            <div className="flex-1 overflow-hidden">
+              <MessageFeed messages={active.messages} />
+            </div>
+
+            {/* Prompt */}
+            {(isReady || active.state === "thinking" || active.state === "speaking") && (
+              <div className="shrink-0 border-t border-gray-800 px-6 py-4">
+                <PromptInput
+                  onSubmit={(text) => sendPrompt(active.id, text)}
+                  onInterrupt={() => sendInterrupt(active.id)}
+                  disabled={!isReady}
+                />
+              </div>
+            )}
+          </>
+        )}
       </div>
+    </div>
+  );
+}
 
-      {error && (
-        <div className="mx-6 mt-4 px-4 py-3 bg-red-950 border border-red-800 rounded-lg text-red-300 text-sm">
-          {error}
-        </div>
-      )}
-
-      <div className="flex-1 overflow-hidden">
-        <MessageFeed messages={messages} />
-      </div>
-
-      {(isReady || sessionState === "thinking" || sessionState === "speaking") && (
-        <div className="border-t border-gray-800 px-6 py-4">
-          <PromptInput onSubmit={sendPrompt} onInterrupt={sendInterrupt} disabled={!isReady} />
-        </div>
-      )}
-    </main>
+function AgentIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#6366f1" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="8" r="4" />
+      <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
+    </svg>
   );
 }
