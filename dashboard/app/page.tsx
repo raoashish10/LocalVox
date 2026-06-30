@@ -14,7 +14,12 @@ export type Agent = {
   persona: string;
   voice_id: string;
   voice_label: string;
+  model_id: string;
+  model_label: string;
+  model_size_mb: number;
   color: string;
+  ttfa_ms: number;
+  model_load_ms: number;
 };
 
 export type Message = {
@@ -138,10 +143,13 @@ export default function Home() {
       const data = await res.json();
 
       const agentMap: Record<string, Agent> = {};
-      data.agents.forEach((a: Agent) => { agentMap[a.agent_id] = a; });
+      const agents: Agent[] = data.agents.map((a: Agent) => ({
+        ...a, ttfa_ms: 0, model_load_ms: 0,
+      }));
+      agents.forEach((a) => { agentMap[a.agent_id] = a; });
       agentMapRefs.current[session.id] = agentMap;
 
-      updateSession(session.id, { agents: data.agents, backendId: data.session_id });
+      updateSession(session.id, { agents, backendId: data.session_id });
 
       const ws = new WebSocket(`ws://localhost:8000/session/${data.session_id}/stream`);
       wsRefs.current[session.id] = ws;
@@ -180,10 +188,17 @@ export default function Home() {
 
         if (msg.type === "audio_chunk") {
           const buffered = pendingMsgRefs.current[sid]?.[msg.agent_id];
+          // Flush buffered text message and update TTFA metrics on first chunk
           if (buffered) {
-            setSessions((prev) => prev.map((s) =>
-              s.id === sid ? { ...s, messages: [...s.messages, buffered] } : s
-            ));
+            setSessions((prev) => prev.map((s) => {
+              if (s.id !== sid) return s;
+              const agents = msg.ttfa_ms > 0
+                ? s.agents.map((a) => a.agent_id === msg.agent_id
+                    ? { ...a, ttfa_ms: msg.ttfa_ms, model_load_ms: msg.model_load_ms ?? 0 }
+                    : a)
+                : s.agents;
+              return { ...s, messages: [...s.messages, buffered], agents };
+            }));
             delete pendingMsgRefs.current[sid][msg.agent_id];
           }
           const raw = atob(msg.audio);
@@ -247,6 +262,21 @@ export default function Home() {
     const ws = wsRefs.current[sessionId];
     if (ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "set_voice", agent_id: agentId, voice }));
+    }
+  }, []);
+
+  const changeModel = useCallback((sessionId: string, agentId: string, modelId: string) => {
+    // Reset metrics when model changes; backend will send new cold-load time
+    setSessions((prev) => prev.map((s) =>
+      s.id === sessionId
+        ? { ...s, agents: s.agents.map((a) =>
+            a.agent_id === agentId ? { ...a, model_id: modelId, ttfa_ms: 0, model_load_ms: 0 } : a
+          )}
+        : s
+    ));
+    const ws = wsRefs.current[sessionId];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "set_model", agent_id: agentId, model_id: modelId }));
     }
   }, []);
 
@@ -339,6 +369,7 @@ export default function Home() {
                     agent={a}
                     isActive={active.activeAgentId === a.agent_id}
                     onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
+                    onModelChange={(agentId, modelId) => changeModel(active.id, agentId, modelId)}
                   />
                 ))}
               </div>

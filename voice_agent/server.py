@@ -1,17 +1,24 @@
 """
-FastAPI server exposing:
-  POST /session/start         — parse agent definitions, return session spec
-  WS   /session/{id}/stream  — bidirectional: client sends prompts, server streams events
+FastAPI server.
 
-Client → server messages (JSON):
-  {"type": "prompt", "text": "..."}
+REST:
+  GET  /models                   — list available TTS models + voices
+  POST /session/start            — parse agent definitions, return session spec
+  WS   /session/{id}/stream      — bidirectional event stream
 
-Server → client messages (JSON):
+Client → server (WS JSON):
+  {"type": "prompt",    "text": "..."}
+  {"type": "set_voice", "agent_id": "...", "voice": "..."}
+  {"type": "set_model", "agent_id": "...", "model_id": "..."}
+  {"type": "interrupt"}
+
+Server → client (WS JSON):
   {"type": "routing",     "agent_id", "agent_name", "reason"}
   {"type": "turn_start",  "agent_id", "agent_name"}
   {"type": "turn_text",   "agent_id", "agent_name", "text", "latency_ms"}
-  {"type": "audio_chunk", "agent_id", "audio": "<base64>", "ttfa_ms"}
+  {"type": "audio_chunk", "agent_id", "audio"(b64), "ttfa_ms", "model_load_ms"}
   {"type": "audio_end",   "agent_id"}
+  {"type": "interrupted"}
   {"type": "no_match",    "message"}
   {"type": "error",       "message"}
 
@@ -32,6 +39,7 @@ from pydantic import BaseModel
 from orchestrator import parse_session
 from agent_factory import create_agents, AgentConfig
 from session import MultiAgentSession, TurnEvent
+from tts import MODEL_META
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -51,6 +59,20 @@ class StartResponse(BaseModel):
     agents: list[dict]
 
 
+@app.get("/models")
+async def list_models():
+    return [
+        {
+            "model_id":    meta.model_id,
+            "label":       meta.label,
+            "size_mb":     meta.size_mb,
+            "description": meta.description,
+            "voices":      meta.voices,
+        }
+        for meta in MODEL_META.values()
+    ]
+
+
 @app.post("/session/start", response_model=StartResponse)
 async def start_session(req: StartRequest):
     try:
@@ -62,7 +84,7 @@ async def start_session(req: StartRequest):
     session_id = str(uuid.uuid4())[:8]
     _sessions[session_id] = MultiAgentSession(agents=agents)
 
-    log.info(f"Session {session_id}: {[a.name for a in agents]}")
+    log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}")
     return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents])
 
 
@@ -81,36 +103,39 @@ async def stream_session(websocket: WebSocket, session_id: str):
             if event.kind == "routing":
                 await websocket.send_json({
                     "type": "routing",
-                    "agent_id": event.agent.agent_id,
+                    "agent_id":   event.agent.agent_id,
                     "agent_name": event.agent.name,
-                    "reason": event.routing_reason,
+                    "reason":     event.routing_reason,
                 })
             elif event.kind == "turn_start":
                 await websocket.send_json({
                     "type": "turn_start",
-                    "agent_id": event.agent.agent_id,
+                    "agent_id":   event.agent.agent_id,
                     "agent_name": event.agent.name,
                 })
             elif event.kind == "turn_text":
                 await websocket.send_json({
-                    "type": "turn_text",
-                    "agent_id": event.agent.agent_id,
+                    "type":       "turn_text",
+                    "agent_id":   event.agent.agent_id,
                     "agent_name": event.agent.name,
-                    "text": event.text,
+                    "text":       event.text,
                     "latency_ms": event.latency_ms,
                 })
             elif event.kind == "audio_chunk":
                 await websocket.send_json({
-                    "type": "audio_chunk",
-                    "agent_id": event.agent.agent_id,
-                    "audio": base64.b64encode(event.audio).decode(),
-                    "ttfa_ms": event.latency_ms,
+                    "type":           "audio_chunk",
+                    "agent_id":       event.agent.agent_id,
+                    "audio":          base64.b64encode(event.audio).decode(),
+                    "ttfa_ms":        round(event.ttfa_ms, 1),
+                    "model_load_ms":  round(event.model_load_ms, 1),
                 })
             elif event.kind == "audio_end":
                 await websocket.send_json({
-                    "type": "audio_end",
+                    "type":     "audio_end",
                     "agent_id": event.agent.agent_id,
                 })
+            elif event.kind == "interrupted":
+                await websocket.send_json({"type": "interrupted"})
             elif event.kind == "no_match":
                 await websocket.send_json({"type": "no_match", "message": event.text})
         except Exception as e:
@@ -125,6 +150,8 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     await session.handle_prompt(prompt, on_event)
             elif data.get("type") == "set_voice":
                 session.update_voice(data.get("agent_id", ""), data.get("voice", ""))
+            elif data.get("type") == "set_model":
+                session.update_model(data.get("agent_id", ""), data.get("model_id", ""))
             elif data.get("type") == "interrupt":
                 session.interrupt()
     except WebSocketDisconnect:
@@ -141,10 +168,13 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
 def _agent_dict(a: AgentConfig) -> dict:
     return {
-        "agent_id": a.agent_id,
-        "name": a.name,
-        "persona": a.persona,
-        "voice_id": a.voice_id,
+        "agent_id":    a.agent_id,
+        "name":        a.name,
+        "persona":     a.persona,
+        "voice_id":    a.voice_id,
         "voice_label": a.voice_label,
-        "color": a.color,
+        "model_id":    a.model_id,
+        "model_label": a.model_label,
+        "model_size_mb": a.model_size_mb,
+        "color":       a.color,
     }

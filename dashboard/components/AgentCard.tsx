@@ -2,27 +2,48 @@
 
 import { Agent } from "@/app/page";
 
-export const KOKORO_VOICES = [
-  { id: "af_heart",   label: "Heart",   desc: "Warm American female" },
-  { id: "am_michael", label: "Michael", desc: "American male" },
-  { id: "bf_emma",    label: "Emma",    desc: "British female" },
-  { id: "bm_george",  label: "George",  desc: "British male" },
-  { id: "af_nova",    label: "Nova",    desc: "Bright American female" },
-  { id: "am_liam",    label: "Liam",    desc: "American male" },
-  { id: "af_bella",   label: "Bella",   desc: "American female" },
-  { id: "bm_lewis",   label: "Lewis",   desc: "British male" },
-];
+// Voice options per model — fetched from /models at startup, hardcoded here as fallback
+export const MODEL_VOICES: Record<string, { id: string; label: string }[]> = {
+  kokoro: [
+    { id: "af_heart",   label: "Heart" },
+    { id: "am_michael", label: "Michael" },
+    { id: "bf_emma",    label: "Emma" },
+    { id: "bm_george",  label: "George" },
+    { id: "af_nova",    label: "Nova" },
+    { id: "am_liam",    label: "Liam" },
+  ],
+  piper: [
+    { id: "en_US-lessac-medium", label: "Lessac (US)" },
+    { id: "en_GB-alan-medium",   label: "Alan (GB)" },
+    { id: "en_US-ryan-high",     label: "Ryan (US)" },
+  ],
+  styletts2: [
+    { id: "default", label: "Default" },
+  ],
+};
+
+export const MODEL_META: Record<string, { label: string; size_mb: number }> = {
+  kokoro:    { label: "Kokoro 82M",  size_mb: 82 },
+  piper:     { label: "Piper ONNX",  size_mb: 55 },
+  styletts2: { label: "StyleTTS2",   size_mb: 300 },
+};
+
+const ALL_MODELS = Object.entries(MODEL_META).map(([id, m]) => ({ id, ...m }));
 
 type Props = {
   agent: Agent;
   isActive: boolean;
   onVoiceChange: (agentId: string, voice: string) => void;
+  onModelChange: (agentId: string, modelId: string) => void;
 };
 
-export default function AgentCard({ agent, isActive, onVoiceChange }: Props) {
+export default function AgentCard({ agent, isActive, onVoiceChange, onModelChange }: Props) {
+  const voices = MODEL_VOICES[agent.model_id] ?? [];
+  const modelMeta = MODEL_META[agent.model_id];
+
   return (
     <div
-      className={`flex items-center gap-3 px-4 py-3 rounded-xl border transition-all duration-300 ${
+      className={`flex items-start gap-3 px-4 py-3 rounded-xl border transition-all duration-300 ${
         isActive ? "scale-105" : "border-gray-800 bg-gray-900"
       }`}
       style={{
@@ -33,14 +54,15 @@ export default function AgentCard({ agent, isActive, onVoiceChange }: Props) {
     >
       {/* Avatar */}
       <div
-        className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0"
+        className="w-9 h-9 rounded-full flex items-center justify-center text-sm font-bold text-white shrink-0 mt-0.5"
         style={{ backgroundColor: agent.color }}
       >
         {agent.name[0].toUpperCase()}
       </div>
 
-      <div className="min-w-0">
-        <div className="flex items-center gap-2 mb-1">
+      <div className="min-w-0 flex-1">
+        {/* Name + speaking dots */}
+        <div className="flex items-center gap-2 mb-1.5">
           <span className="font-medium text-sm text-gray-100">{agent.name}</span>
           {isActive && (
             <span className="flex gap-0.5 items-center">
@@ -55,27 +77,60 @@ export default function AgentCard({ agent, isActive, onVoiceChange }: Props) {
           )}
         </div>
 
-        {/* Model badge */}
+        {/* Model selector */}
         <div className="flex items-center gap-1.5 mb-1.5">
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-500 font-mono">kokoro-82m</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-500 font-mono">claude-haiku</span>
+          <select
+            value={agent.model_id}
+            onChange={(e) => onModelChange(agent.agent_id, e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            className="text-[10px] bg-gray-800 border border-gray-700 rounded px-1.5 py-0.5 text-indigo-400 font-mono hover:border-indigo-500/60 focus:outline-none transition-colors cursor-pointer"
+          >
+            {ALL_MODELS.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.label} ({m.size_mb}MB)
+              </option>
+            ))}
+          </select>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-gray-800 text-gray-500 font-mono">
+            claude-haiku
+          </span>
         </div>
 
-        {/* Voice dropdown */}
+        {/* Voice selector */}
         <select
           value={agent.voice_id}
           onChange={(e) => onVoiceChange(agent.agent_id, e.target.value)}
-          className="text-xs bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 text-gray-400 hover:border-gray-500 focus:outline-none focus:border-indigo-500 transition-colors cursor-pointer"
-          style={{ color: isActive ? agent.color : undefined }}
           onClick={(e) => e.stopPropagation()}
+          className="text-xs bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 text-gray-400 hover:border-gray-500 focus:outline-none focus:border-indigo-500 transition-colors cursor-pointer w-full"
+          style={{ color: isActive ? agent.color : undefined }}
         >
-          {KOKORO_VOICES.map((v) => (
-            <option key={v.id} value={v.id}>
-              {v.label} — {v.desc}
-            </option>
+          {voices.map((v) => (
+            <option key={v.id} value={v.id}>{v.label}</option>
           ))}
         </select>
+
+        {/* Inference metrics */}
+        {(agent.ttfa_ms > 0 || agent.model_load_ms > 0) && (
+          <div className="flex gap-2 mt-1.5 flex-wrap">
+            {agent.ttfa_ms > 0 && (
+              <MetricChip label="TTFA" value={`${agent.ttfa_ms.toFixed(0)}ms`} color={agent.color} />
+            )}
+            {agent.model_load_ms > 0 && (
+              <MetricChip label="cold load" value={`${(agent.model_load_ms / 1000).toFixed(1)}s`} color="#f59e0b" />
+            )}
+          </div>
+        )}
       </div>
     </div>
+  );
+}
+
+function MetricChip({ label, value, color }: { label: string; value: string; color: string }) {
+  return (
+    <span className="text-[10px] px-1.5 py-0.5 rounded font-mono flex items-center gap-1"
+      style={{ backgroundColor: color + "18", color }}>
+      <span className="opacity-60">{label}</span>
+      <span className="font-semibold">{value}</span>
+    </span>
   );
 }

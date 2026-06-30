@@ -1,19 +1,18 @@
 """
-Multi-agent session with streaming TTS and interruption support.
+Multi-agent session with streaming TTS, interruption support, and inference metrics.
 
-Streaming: Kokoro PCM chunks are sent to the client as they are generated —
-the first audio plays before synthesis is complete (~40-60% latency reduction).
-
-Interruption: when the user starts speaking mid-response, the frontend sends
-{"type": "interrupt"}. The session sets a threading.Event that the Kokoro
-generator checks between chunks — audio stops within one chunk boundary.
+Metrics emitted per turn:
+  - model_load_ms: non-zero only when the TTS model was cold-loaded this turn
+  - ttfa_ms: wall-clock time from TTS start to first audio chunk sent to client
+  - latency_ms: LLM inference time (already tracked)
 """
 
 from __future__ import annotations
 import asyncio
 import logging
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Callable, Awaitable
 
 from langchain_core.messages import HumanMessage, AIMessage
@@ -28,12 +27,14 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class TurnEvent:
-    kind: str          # routing | turn_start | turn_text | audio_chunk | audio_end | no_match | interrupted
+    kind: str   # routing|turn_start|turn_text|audio_chunk|audio_end|no_match|interrupted
     agent: AgentConfig | None = None
     text: str = ""
     audio: bytes = b""
     latency_ms: float = 0.0
     routing_reason: str = ""
+    ttfa_ms: float = 0.0        # time to first audio chunk (ms)
+    model_load_ms: float = 0.0  # >0 only when model was cold-loaded this turn
 
 
 EventCallback = Callable[[TurnEvent], Awaitable[None]]
@@ -49,7 +50,6 @@ class MultiAgentSession:
         self._stop_event = threading.Event()
 
     def interrupt(self):
-        """Signal current TTS generation to stop between chunks."""
         self._stop_event.set()
         log.info("Session interrupted")
 
@@ -59,8 +59,16 @@ class MultiAgentSession:
             agent.voice_id = voice
             log.info(f"[{agent.name}] voice → {voice}")
 
+    def update_model(self, agent_id: str, model_id: str):
+        agent = self._agent_map.get(agent_id)
+        if agent:
+            from tts import MODEL_META, default_voice
+            agent.model_id = model_id
+            agent.voice_id = default_voice(model_id)
+            agent.voice_label = MODEL_META[model_id].voices[0]["label"] if MODEL_META[model_id].voices else model_id
+            log.info(f"[{agent.name}] model → {model_id}")
+
     async def handle_prompt(self, prompt: str, on_event: EventCallback):
-        # Clear any previous interrupt before starting
         self._stop_event.clear()
 
         loop = asyncio.get_event_loop()
@@ -122,11 +130,8 @@ class MultiAgentSession:
                 None, self._memory.extract_and_store, agent.name, prompt, text
             )
 
-            await on_event(TurnEvent(
-                kind="turn_text", agent=agent, text=text, latency_ms=llm_ms,
-            ))
+            await on_event(TurnEvent(kind="turn_text", agent=agent, text=text, latency_ms=llm_ms))
 
-            # Stream TTS chunks as they are generated
             interrupted = await _stream_tts(agent, text, self._stop_event, on_event)
             if interrupted:
                 await on_event(TurnEvent(kind="interrupted"))
@@ -136,24 +141,25 @@ class MultiAgentSession:
 async def _stream_tts(agent: AgentConfig, text: str,
                       stop_event: threading.Event,
                       on_event: EventCallback) -> bool:
-    """
-    Stream Kokoro PCM chunks to the client as they are generated.
-    Returns True if interrupted mid-stream.
-    """
-    from tts import KokoroTTS
-    tts = KokoroTTS(voice=agent.voice_id)
-    loop = asyncio.get_event_loop()
+    """Stream TTS chunks, emitting ttfa_ms on first chunk and model_load_ms if cold-loaded."""
+    from tts import get_model, get_load_stats
 
-    # Run the Kokoro generator in a thread, yielding chunks via a queue
+    model_id = agent.model_id
+    stats_before = get_load_stats(model_id)
+    was_loaded = stats_before.loaded
+
+    tts_model = get_model(model_id)
+    loop = asyncio.get_event_loop()
     chunk_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+    t_start = time.perf_counter()
 
     def _generate():
         try:
-            for chunk in tts.stream(text, stop_event=stop_event):
+            for chunk in tts_model.stream(text, agent.voice_id, stop_event=stop_event):
                 loop.call_soon_threadsafe(chunk_queue.put_nowait, chunk)
-            loop.call_soon_threadsafe(chunk_queue.put_nowait, None)  # sentinel
+            loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
         except Exception as e:
-            log.error(f"TTS generation error: {e}")
+            log.error(f"TTS generation error [{model_id}]: {e}")
             loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
 
     threading.Thread(target=_generate, daemon=True).start()
@@ -165,18 +171,28 @@ async def _stream_tts(agent: AgentConfig, text: str,
         chunk = await chunk_queue.get()
         if chunk is None:
             break
-
         if stop_event.is_set():
             interrupted = True
             break
+
+        ttfa = 0.0
+        load_ms = 0.0
+        if first:
+            ttfa = (time.perf_counter() - t_start) * 1000
+            stats_after = get_load_stats(model_id)
+            if not was_loaded and stats_after.loaded:
+                load_ms = stats_after.load_ms
+            log.info(f"[{agent.name}/{model_id}] TTFA {ttfa:.0f}ms" +
+                     (f"  cold-load {load_ms:.0f}ms" if load_ms else ""))
+            first = False
 
         await on_event(TurnEvent(
             kind="audio_chunk",
             agent=agent,
             audio=chunk,
-            latency_ms=0,
+            ttfa_ms=ttfa,
+            model_load_ms=load_ms,
         ))
-        first = False
 
     if not interrupted:
         await on_event(TurnEvent(kind="audio_end", agent=agent))
