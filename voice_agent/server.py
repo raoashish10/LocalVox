@@ -30,21 +30,70 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import threading
 import uuid
+from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from orchestrator import parse_session
 from agent_factory import create_agents, AgentConfig
 from session import MultiAgentSession, TurnEvent
-from tts import MODEL_META
+from tts import MODEL_META, get_model, default_voice
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
-app = FastAPI(title="Voice Agent Platform")
+
+_whisper = None
+_whisper_lock = threading.Lock()
+
+def _get_whisper():
+    global _whisper
+    if _whisper is None:
+        with _whisper_lock:
+            if _whisper is None:
+                from faster_whisper import WhisperModel
+                log.info("Loading Whisper base.en…")
+                import time; t0 = time.perf_counter()
+                _whisper = WhisperModel("base.en", device="cpu", compute_type="int8")
+                log.info(f"Whisper loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
+    return _whisper
+
+
+def _warm_models():
+    """Load all TTS models + Whisper in background threads so they're ready on first request."""
+    def _load_tts(model_id: str):
+        try:
+            voice = default_voice(model_id)
+            model = get_model(model_id)
+            list(model.stream("Hello.", voice))
+            log.info(f"[warmup] {model_id} ready")
+        except Exception as e:
+            log.warning(f"[warmup] {model_id} failed: {e}")
+
+    def _load_whisper():
+        try:
+            _get_whisper()
+            log.info("[warmup] whisper ready")
+        except Exception as e:
+            log.warning(f"[warmup] whisper failed: {e}")
+
+    for mid in MODEL_META:
+        threading.Thread(target=_load_tts, args=(mid,), daemon=True, name=f"warmup-{mid}").start()
+    threading.Thread(target=_load_whisper, daemon=True, name="warmup-whisper").start()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    log.info("Warming up TTS models in background…")
+    _warm_models()
+    yield
+
+
+app = FastAPI(title="Voice Agent Platform", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 _sessions: dict[str, MultiAgentSession] = {}
@@ -71,6 +120,26 @@ async def list_models():
         }
         for meta in MODEL_META.values()
     ]
+
+
+@app.post("/transcribe")
+async def transcribe(audio: UploadFile = File(...)):
+    import tempfile, os, time
+    data = await audio.read()
+    suffix = os.path.splitext(audio.filename or "audio.webm")[1] or ".webm"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+        f.write(data)
+        tmp_path = f.name
+    try:
+        t0 = time.perf_counter()
+        model = _get_whisper()
+        segments, _ = model.transcribe(tmp_path, language="en", vad_filter=True)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        elapsed = (time.perf_counter() - t0) * 1000
+        log.info(f"Whisper transcribed in {elapsed:.0f}ms: {text!r}")
+        return {"text": text, "latency_ms": round(elapsed, 1)}
+    finally:
+        os.unlink(tmp_path)
 
 
 @app.post("/session/start", response_model=StartResponse)

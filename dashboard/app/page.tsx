@@ -73,6 +73,7 @@ export default function Home() {
 
   // Per-session refs — keyed by session id
   const wsRefs = useRef<Record<string, WebSocket>>({});
+  const sendingRef = useRef<Record<string, boolean>>({});  // prevents double-send per session
   const audioCtxRefs = useRef<Record<string, AudioContext | null>>({});
   const nextPlayTimeRefs = useRef<Record<string, number>>({});
   const msgCounterRef = useRef(0);
@@ -208,18 +209,22 @@ export default function Home() {
         }
 
         if (msg.type === "audio_end") {
+          sendingRef.current[sid] = false;
           updateSession(sid, { activeAgentId: null, state: "ready" });
         }
 
         if (msg.type === "interrupted") {
+          sendingRef.current[sid] = false;
           updateSession(sid, { activeAgentId: null, state: "ready" });
         }
 
         if (msg.type === "no_match") {
+          sendingRef.current[sid] = false;
           updateSession(sid, { state: "ready" });
         }
 
         if (msg.type === "error") {
+          sendingRef.current[sid] = false;
           updateSession(sid, { error: msg.message, state: "error" });
         }
       };
@@ -283,6 +288,8 @@ export default function Home() {
   const sendPrompt = useCallback((sessionId: string, text: string) => {
     const ws = wsRefs.current[sessionId];
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (sendingRef.current[sessionId]) return;  // drop duplicate within same turn
+    sendingRef.current[sessionId] = true;
     const msgId = `msg-${++msgCounterRef.current}`;
     setSessions((prev) => prev.map((s) =>
       s.id === sessionId

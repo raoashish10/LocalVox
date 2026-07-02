@@ -175,10 +175,11 @@ def _get_piper_voice(voice_id: str):
 
                 # voice_id format: "en_US-lessac-medium"
                 parts = voice_id.split("-")
-                lang_code = parts[0]               # "en_US"
-                lang2 = lang_code.replace("_", "/", 1)  # "en/en_US"
-                name = parts[1]                    # "lessac"
-                quality = parts[2]                 # "medium"
+                lang_code = parts[0]                        # "en_US" or "en_GB"
+                lang_family = lang_code.split("_")[0]       # "en"
+                lang2 = f"{lang_family}/{lang_code}"        # "en/en_US" or "en/en_GB"
+                name = parts[1]                             # "lessac"
+                quality = parts[2]                          # "medium"
                 hf_prefix = f"{lang2}/{name}/{quality}/{voice_id}"
 
                 onnx_local   = models_dir / f"{voice_id}.onnx"
@@ -223,19 +224,13 @@ class PiperModel(TTSModel):
     NATIVE_RATE = 22_050
 
     def _stream_native(self, text, voice, stop_event):
-        import wave
         voice_obj = _get_piper_voice(voice)
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            voice_obj.synthesize(text, wf)
-        buf.seek(44)  # skip WAV header
-        raw = buf.read()
-        audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-        chunk_size = self.NATIVE_RATE // 10
-        for i in range(0, len(audio), chunk_size):
+        # synthesize_stream_raw yields raw int16 PCM bytes directly
+        for raw_bytes in voice_obj.synthesize_stream_raw(text):
             if stop_event and stop_event.is_set():
                 return
-            yield audio[i:i + chunk_size]
+            audio = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            yield audio
 
 
 # ── StyleTTS2 ─────────────────────────────────────────────────────────────────
@@ -249,14 +244,25 @@ def _get_styletts2():
     if _styletts2_model is None:
         with _styletts2_lock:
             if _styletts2_model is None:
-                from styletts2.tts import StyleTTS2
-                stats = _load_stats["styletts2"]
-                log.info("Loading StyleTTS2…")
-                t0 = time.perf_counter()
-                _styletts2_model = StyleTTS2()
-                stats.load_ms = (time.perf_counter() - t0) * 1000
-                stats.loaded = True
-                log.info(f"StyleTTS2 loaded in {stats.load_ms:.0f}ms")
+                # PyTorch 2.6 changed weights_only default to True which breaks
+                # older StyleTTS2 checkpoints — patch torch.load before importing
+                import torch
+                _orig_load = torch.load
+                def _patched_load(*args, **kwargs):
+                    kwargs.setdefault("weights_only", False)
+                    return _orig_load(*args, **kwargs)
+                torch.load = _patched_load
+                try:
+                    from styletts2.tts import StyleTTS2
+                    stats = _load_stats["styletts2"]
+                    log.info("Loading StyleTTS2…")
+                    t0 = time.perf_counter()
+                    _styletts2_model = StyleTTS2()
+                    stats.load_ms = (time.perf_counter() - t0) * 1000
+                    stats.loaded = True
+                    log.info(f"StyleTTS2 loaded in {stats.load_ms:.0f}ms")
+                finally:
+                    torch.load = _orig_load  # restore immediately after load
     return _styletts2_model
 
 
