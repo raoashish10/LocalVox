@@ -8,9 +8,10 @@ type Props = {
   onSubmit: (text: string) => void;
   disabled: boolean;
   onInterrupt: () => void;
+  onRecordingChange?: (active: boolean) => void;
 };
 
-export default function PromptInput({ onSubmit, disabled, onInterrupt }: Props) {
+export default function PromptInput({ onSubmit, disabled, onInterrupt, onRecordingChange }: Props) {
   const [value, setValue] = useState("");
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -46,6 +47,7 @@ export default function PromptInput({ onSubmit, disabled, onInterrupt }: Props) 
         // Stop all tracks to release mic
         stream.getTracks().forEach((t) => t.stop());
         setListening(false);
+        onRecordingChange?.(false);
         setTranscribing(true);
         try {
           const blob = new Blob(chunksRef.current, { type: mimeType });
@@ -70,6 +72,7 @@ export default function PromptInput({ onSubmit, disabled, onInterrupt }: Props) 
       mediaRecorderRef.current = recorder;
       recorder.start();
       setListening(true);
+      onRecordingChange?.(true);   // pause the barge-in mic monitor so it doesn't double-submit this utterance
       onInterrupt(); // interrupt any playing audio when mic starts
     } catch {
       alert("Microphone access denied.");

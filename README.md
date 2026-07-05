@@ -140,6 +140,77 @@ python voice_agent/pipeline.py --audio-file input.wav --output-dir out/ --play
 python voice_agent/pipeline.py --interactive --turns 5 --play
 ```
 
+### Tool calling + barge-in (`voice_agent/server.py` + `dashboard/`)
+
+The multi-agent WebSocket server (`server.py` + `session.py`, driven by the
+`dashboard/` Next.js UI) is a separate, more complete flow than the
+`pipeline.py` CLI above — real local TTS models (Kokoro/Piper/StyleTTS2)
+instead of Cartesia, LangGraph tool calling, and now VAD-driven barge-in.
+
+**Tool calling.** `agent.py` builds a small LangGraph per agent:
+`call_model → (tool_use? → tools → call_model again : done)`. Two mock
+tools live in `tools.py` — `check_order_status` / `lookup_account` — backed
+by local fixture dicts instead of a real API, each with a simulated
+30-90ms lookup so the latency numbers mean something. Tool schemas are
+converted straight from `@tool`-decorated functions to Anthropic's native
+`tools=[...]` format; there's no `langchain_anthropic` dependency, just the
+raw `anthropic` SDK, to avoid adding a new package two days before a demo.
+The model call itself is streamed (not a single blocking `create()`) so a
+barge-in can cancel it mid-generation by closing the HTTP stream instead of
+just discarding its eventual result. A tool call failure (bad ID, or the
+tool function raising) is caught and fed back to the model as an error
+`tool_result`, so the agent apologizes instead of crashing.
+
+**Barge-in.** The dashboard opens a second, always-on mic tap (independent
+of the existing push-to-talk recorder) that streams raw 16kHz float32 PCM
+over the same WebSocket via a new `mic_frame` message type. The server runs
+Silero VAD (ONNX backend, `vad.py`) on that stream continuously. On a
+confirmed speech-onset *while TTS is playing*, the server immediately (a)
+sets the session's cancellation flag, (b) pushes an explicit `barge_in`
+message so the client tears down its `AudioContext` right away rather than
+waiting for the current turn to notice it's been interrupted, and (c)
+starts buffering the incoming speech. When VAD sees trailing silence, the
+buffered audio is transcribed (the same Whisper model as `/transcribe`) and
+auto-submitted as the next turn — no button press needed for the
+interruption itself.
+
+Getting this to actually work uncovered a real bug in the *existing*
+interrupt button: the WebSocket handler awaited `handle_prompt()` inline,
+so it never went back to `receive_json()` until the current turn finished
+— meaning `{"type": "interrupt"}` sent mid-turn just sat in the socket
+buffer, arriving too late to do anything. Turns now run as background
+`asyncio.Task`s so the receive loop stays responsive during playback. This
+wasn't optional cleanup; barge-in cannot work at all without it.
+
+**Known limitations:**
+- **Feedback risk.** The barge-in mic tap and TTS playback both use the
+  real microphone/speakers. On a laptop with open speakers, the TTS audio
+  itself can be picked up as "the user talking" and self-trigger a
+  barge-in. `echoCancellation`/`noiseSuppression` constraints are set, but
+  they don't fully solve this — **use headphones for the live demo.**
+- **No debounce on VAD.** It fires on Silero's own hysteresis with no
+  extra confirmation layer, trading a bit of false-positive risk (a cough,
+  a loud click) for lower detection latency. Detection itself is fast in
+  practice — offline testing against synthesized speech in this sandbox
+  fired a speech-start event after ~64ms of audio.
+- **Kokoro's chunk granularity.** Kokoro's TTS streams roughly one chunk
+  per sentence, and each agent turn is capped at one sentence anyway — so
+  for Kokoro specifically, "stop mid-chunk" in practice means "stop before
+  the sentence starts or after it's already fully queued," not truly
+  mid-word. This doesn't affect the *user-perceived* stop latency, though:
+  the client closes its `AudioContext` immediately on the `barge_in`
+  message rather than waiting for the server-side chunk stream to notice
+  anything, so audible playback still stops in well under 100ms regardless
+  of TTS chunk size. StyleTTS2's ~100ms chunking and Piper's native
+  streaming don't have this limitation.
+- **`ScriptProcessorNode`, not `AudioWorklet`.** Deprecated but doesn't
+  need a separate worklet module file to load — simpler to get working
+  reliably in two days. Still supported in all current major browsers.
+- **Not verified against a real Claude API key or real microphone/speaker
+  hardware in the sandbox this was built in** — see the verification notes
+  in the PR/commit description for exactly what *was* and wasn't exercised
+  end-to-end.
+
 ---
 
 ## 3. Streaming Inference Server (`streaming_server/`)

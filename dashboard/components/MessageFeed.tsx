@@ -79,6 +79,19 @@ function AgentMessage({ msg }: { msg: Message }) {
           </div>
         )}
 
+        {msg.tool_calls && msg.tool_calls.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {msg.tool_calls.map((name, i) => (
+              <span
+                key={`${name}-${i}`}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono border border-amber-700/40 text-amber-400 bg-amber-950/30"
+              >
+                🔧 {name}
+              </span>
+            ))}
+          </div>
+        )}
+
         <div
           className="text-sm text-gray-200 leading-relaxed px-4 py-3 rounded-2xl rounded-tl-sm"
           style={{ backgroundColor: `${msg.color}18`, border: `1px solid ${msg.color}30` }}
