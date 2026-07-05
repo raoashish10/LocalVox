@@ -11,14 +11,23 @@ Client → server (WS JSON):
   {"type": "set_voice", "agent_id": "...", "voice": "..."}
   {"type": "set_model", "agent_id": "...", "model_id": "..."}
   {"type": "interrupt"}
+  {"type": "mic_frame", "audio": "..."(b64 float32 PCM, 16kHz mono)}
+    — continuous mic stream for barge-in VAD; sent whenever the client's
+      mic monitoring is active (see dashboard). Harmless to send at any
+      session state; the server only acts on it while TTS is playing.
 
 Server → client (WS JSON):
   {"type": "routing",     "agent_id", "agent_name", "reason"}
   {"type": "turn_start",  "agent_id", "agent_name"}
-  {"type": "turn_text",   "agent_id", "agent_name", "text", "latency_ms"}
+  {"type": "turn_text",   "agent_id", "agent_name", "text", "latency_ms", "tool_calls"}
   {"type": "audio_chunk", "agent_id", "audio"(b64), "ttfa_ms", "model_load_ms"}
   {"type": "audio_end",   "agent_id"}
   {"type": "interrupted"}
+  {"type": "barge_in"}                — user started speaking during TTS playback;
+                                         stop audio playback immediately, don't wait
+                                         for "interrupted".
+  {"type": "user_transcript", "text"} — what the barge-in speech was transcribed to,
+                                         auto-submitted as the next prompt.
   {"type": "no_match",    "message"}
   {"type": "error",       "message"}
 
@@ -30,10 +39,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import os
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 
+import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -42,9 +54,12 @@ from orchestrator import parse_session
 from agent_factory import create_agents, AgentConfig
 from session import MultiAgentSession, TurnEvent
 from tts import MODEL_META, get_model, default_voice
+from vad import BargeInVAD, SAMPLE_RATE as VAD_SAMPLE_RATE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
+
+MAX_BARGE_IN_BUFFER_SEC = 8.0   # force-finalize a barge-in utterance if VAD never sees trailing silence
 
 
 _whisper = None
@@ -81,9 +96,29 @@ def _warm_models():
         except Exception as e:
             log.warning(f"[warmup] whisper failed: {e}")
 
+    def _load_vad():
+        try:
+            BargeInVAD()
+            log.info("[warmup] silero-vad ready")
+        except Exception as e:
+            log.warning(f"[warmup] silero-vad failed: {e}")
+
     for mid in MODEL_META:
         threading.Thread(target=_load_tts, args=(mid,), daemon=True, name=f"warmup-{mid}").start()
     threading.Thread(target=_load_whisper, daemon=True, name="warmup-whisper").start()
+    threading.Thread(target=_load_vad, daemon=True, name="warmup-vad").start()
+
+
+def _transcribe_pcm_f32(pcm_bytes: bytes) -> str:
+    """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in
+    mic stream. Same Whisper model as /transcribe, just fed an in-memory
+    array instead of an uploaded file."""
+    audio = np.frombuffer(pcm_bytes, dtype=np.float32)
+    if len(audio) < VAD_SAMPLE_RATE * 0.2:
+        return ""   # too short to be a real utterance
+    model = _get_whisper()
+    segments, _ = model.transcribe(audio, language="en", vad_filter=True)
+    return " ".join(s.text.strip() for s in segments).strip()
 
 
 @asynccontextmanager
@@ -167,6 +202,24 @@ async def stream_session(websocket: WebSocket, session_id: str):
         await websocket.close()
         return
 
+    loop = asyncio.get_event_loop()
+    vad = BargeInVAD()
+
+    # Turn lifecycle: each turn (routing + all agents' text/TTS) runs as its own
+    # background task so this handler's receive loop stays free to read
+    # "interrupt"/"mic_frame" messages *while* a turn is in flight. Without this,
+    # barge-in (and even the old manual interrupt button) could only ever be
+    # noticed after the current turn had already finished on its own.
+    active_turn_task: asyncio.Task | None = None
+
+    # Barge-in state for this connection.
+    barge_in_pending = False   # True from the moment a barge-in fires until its
+                                 # transcript is submitted (or discarded), guards
+                                 # against double-firing on rapid VAD events.
+    buffering = False
+    speech_buffer = bytearray()
+    buffering_started_at = 0.0
+
     async def on_event(event: TurnEvent):
         try:
             if event.kind == "routing":
@@ -189,6 +242,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     "agent_name": event.agent.name,
                     "text":       event.text,
                     "latency_ms": event.latency_ms,
+                    "tool_calls": event.tool_calls,
                 })
             elif event.kind == "audio_chunk":
                 await websocket.send_json({
@@ -210,21 +264,81 @@ async def stream_session(websocket: WebSocket, session_id: str):
         except Exception as e:
             log.error(f"WebSocket send error: {e}")
 
+    async def start_turn(prompt_text: str) -> asyncio.Task:
+        """Start a new turn as a background task, first waiting (briefly) for
+        any still-unwinding previous turn so two turns never run concurrently
+        against the same session state."""
+        nonlocal active_turn_task
+        if active_turn_task is not None and not active_turn_task.done():
+            session.interrupt()
+            try:
+                await asyncio.wait_for(active_turn_task, timeout=2.0)
+            except asyncio.TimeoutError:
+                log.warning(f"Session {session_id}: previous turn hadn't wound down after 2s, "
+                            f"starting the next turn anyway")
+            except Exception as e:
+                log.error(f"Session {session_id}: previous turn raised during wind-down: {e}")
+        active_turn_task = asyncio.create_task(session.handle_prompt(prompt_text, on_event))
+        return active_turn_task
+
+    async def handle_mic_frame(data: dict):
+        nonlocal barge_in_pending, buffering, speech_buffer, buffering_started_at, active_turn_task
+        audio_bytes = base64.b64decode(data.get("audio", ""))
+        if not audio_bytes:
+            return
+        event = await loop.run_in_executor(None, vad.process_bytes, audio_bytes)
+
+        if event == "start" and session.tts_active and not barge_in_pending:
+            barge_in_pending = True
+            buffering = True
+            speech_buffer = bytearray()
+            buffering_started_at = time.monotonic()
+            session.interrupt()   # sets the stop_event: in-flight LLM stream + TTS loop unwind on their own
+            log.info(f"🔴 [session {session_id}] BARGE-IN detected — stopping playback, canceling in-flight generation")
+            await websocket.send_json({"type": "barge_in"})
+
+        if buffering:
+            speech_buffer.extend(audio_bytes)
+            timed_out = (time.monotonic() - buffering_started_at) > MAX_BARGE_IN_BUFFER_SEC
+            if event == "end" or timed_out:
+                if timed_out:
+                    log.info(f"[session {session_id}] barge-in speech buffer hit {MAX_BARGE_IN_BUFFER_SEC}s cap, finalizing")
+                buffering = False
+                pcm = bytes(speech_buffer)
+                speech_buffer = bytearray()
+                transcript = await loop.run_in_executor(None, _transcribe_pcm_f32, pcm)
+                barge_in_pending = False
+                if transcript.strip():
+                    log.info(f"[session {session_id}] barge-in transcript: '{transcript}'")
+                    await websocket.send_json({"type": "user_transcript", "text": transcript})
+                    active_turn_task = await start_turn(transcript)
+                else:
+                    log.info(f"[session {session_id}] barge-in speech transcribed to nothing, ignoring")
+
     try:
         while True:
             data = await websocket.receive_json()
-            if data.get("type") == "prompt":
+            msg_type = data.get("type")
+            if msg_type == "prompt":
                 prompt = data.get("text", "").strip()
                 if prompt:
-                    await session.handle_prompt(prompt, on_event)
-            elif data.get("type") == "set_voice":
+                    active_turn_task = await start_turn(prompt)
+            elif msg_type == "mic_frame":
+                await handle_mic_frame(data)
+            elif msg_type == "set_voice":
                 session.update_voice(data.get("agent_id", ""), data.get("voice", ""))
-            elif data.get("type") == "set_model":
+            elif msg_type == "set_model":
                 session.update_model(data.get("agent_id", ""), data.get("model_id", ""))
-            elif data.get("type") == "interrupt":
+            elif msg_type == "interrupt":
                 session.interrupt()
     except WebSocketDisconnect:
         log.info(f"Session {session_id} disconnected")
+        session.interrupt()
+        if active_turn_task is not None and not active_turn_task.done():
+            try:
+                await asyncio.wait_for(active_turn_task, timeout=2.0)
+            except Exception:
+                pass
     except Exception as e:
         log.error(f"Session {session_id} error: {e}")
         try:

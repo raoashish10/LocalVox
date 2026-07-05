@@ -31,6 +31,7 @@ export type Message = {
   latency_ms: number;
   routing_reason: string;
   isUser?: boolean;
+  tool_calls?: string[];
 };
 
 export type SessionState = "defining" | "starting" | "ready" | "thinking" | "speaking" | "error";
@@ -81,6 +82,15 @@ export default function Home() {
   const pendingMsgRefs = useRef<Record<string, Record<string, Message>>>({});
   const agentMapRefs = useRef<Record<string, Record<string, Agent>>>({});
 
+  // Barge-in mic monitor — a separate always-on mic tap (independent of the
+  // manual push-to-talk recorder in PromptInput) that streams raw 16kHz PCM
+  // to the backend's VAD for the whole time a session is open.
+  const micMonitorRefs = useRef<Record<string, {
+    stream: MediaStream; context: AudioContext;
+    source: MediaStreamAudioSourceNode; processor: ScriptProcessorNode;
+  } | null>>({});
+  const manualRecordingRefs = useRef<Record<string, boolean>>({});  // true while PromptInput's own recorder is active
+
   // ── helpers scoped to a session id ──────────────────────────────────────
 
   const updateSession = useCallback((id: string, patch: Partial<SessionEntry>) => {
@@ -122,6 +132,46 @@ export default function Home() {
     }
   }, [stopAudio]);
 
+  // ── barge-in mic monitor: continuous 16kHz PCM -> backend VAD ────────────
+
+  const stopMicMonitor = useCallback((id: string) => {
+    const m = micMonitorRefs.current[id];
+    if (!m) return;
+    try { m.processor.disconnect(); m.source.disconnect(); } catch { /* already torn down */ }
+    m.stream.getTracks().forEach((t) => t.stop());
+    m.context.close().catch(() => {});
+    micMonitorRefs.current[id] = null;
+  }, []);
+
+  const startMicMonitor = useCallback(async (id: string) => {
+    if (micMonitorRefs.current[id]) return;   // already running
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+      });
+      const context = new AudioContext();
+      const source = context.createMediaStreamSource(stream);
+      // ScriptProcessorNode is deprecated but needs no separate worklet module to
+      // load — the simpler, more reliable choice for a demo on a 2-day clock.
+      const processor = context.createScriptProcessor(2048, 1, 1);
+
+      processor.onaudioprocess = (e) => {
+        if (manualRecordingRefs.current[id]) return;   // manual push-to-talk owns the mic right now
+        const ws = wsRefs.current[id];
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const input = e.inputBuffer.getChannelData(0);
+        const down = downsampleTo16k(input, context.sampleRate);
+        ws.send(JSON.stringify({ type: "mic_frame", audio: encodeBase64Float32(down) }));
+      };
+
+      source.connect(processor);
+      processor.connect(context.destination);   // silent (we never write to outputBuffer) but keeps processing alive
+      micMonitorRefs.current[id] = { stream, context, source, processor };
+    } catch (e) {
+      console.warn("Barge-in mic monitor unavailable (mic permission denied?):", e);
+    }
+  }, []);
+
   // ── launch a session (POST /session/start + open WS) ────────────────────
 
   const launchSession = useCallback(async (session: SessionEntry) => {
@@ -131,6 +181,7 @@ export default function Home() {
     const existing = wsRefs.current[session.id];
     if (existing) { existing.onmessage = null; existing.close(); }
     stopAudio(session.id);
+    stopMicMonitor(session.id);
     pendingReasonRefs.current[session.id] = "";
     pendingMsgRefs.current[session.id] = {};
 
@@ -155,11 +206,33 @@ export default function Home() {
       const ws = new WebSocket(`ws://localhost:8000/session/${data.session_id}/stream`);
       wsRefs.current[session.id] = ws;
 
-      ws.onopen = () => updateSession(session.id, { state: "ready" });
+      ws.onopen = () => {
+        updateSession(session.id, { state: "ready" });
+        startMicMonitor(session.id);   // begin continuous barge-in listening for this session
+      };
 
       ws.onmessage = (evt) => {
         const msg = JSON.parse(evt.data);
         const sid = session.id;
+
+        if (msg.type === "barge_in") {
+          console.log(`[barge-in] detected — stopping playback for session ${sid}`);
+          stopAudio(sid);
+          sendingRef.current[sid] = false;
+          updateSession(sid, { activeAgentId: null, state: "thinking" });
+        }
+
+        if (msg.type === "user_transcript") {
+          const msgId = `msg-${++msgCounterRef.current}`;
+          setSessions((prev) => prev.map((s) =>
+            s.id === sid
+              ? { ...s, messages: [...s.messages, {
+                  id: msgId, agent_id: "user", agent_name: "You",
+                  color: "#6b7280", text: msg.text, latency_ms: 0, routing_reason: "", isUser: true,
+                }]}
+              : s
+          ));
+        }
 
         if (msg.type === "routing") {
           pendingReasonRefs.current[sid] = msg.reason;
@@ -184,6 +257,7 @@ export default function Home() {
             text: msg.text,
             latency_ms: msg.latency_ms,
             routing_reason: reason,
+            tool_calls: msg.tool_calls ?? [],
           };
         }
 
@@ -230,11 +304,14 @@ export default function Home() {
       };
 
       ws.onerror = () => {
+        stopMicMonitor(session.id);
         updateSession(session.id, {
           error: "WebSocket connection failed. Is the server running?",
           state: "error",
         });
       };
+
+      ws.onclose = () => stopMicMonitor(session.id);
 
     } catch (e: unknown) {
       updateSession(session.id, {
@@ -242,7 +319,7 @@ export default function Home() {
         state: "error",
       });
     }
-  }, [updateSession, stopAudio, enqueueAudio]);
+  }, [updateSession, stopAudio, enqueueAudio, startMicMonitor, stopMicMonitor]);
 
   // ── creation flow ────────────────────────────────────────────────────────
 
@@ -403,6 +480,7 @@ export default function Home() {
                 <PromptInput
                   onSubmit={(text) => sendPrompt(active.id, text)}
                   onInterrupt={() => sendInterrupt(active.id)}
+                  onRecordingChange={(rec) => { manualRecordingRefs.current[active.id] = rec; }}
                   disabled={!isReady}
                 />
               </div>
@@ -412,6 +490,31 @@ export default function Home() {
       </div>
     </div>
   );
+}
+
+function downsampleTo16k(input: Float32Array, inputRate: number, targetRate = 16000): Float32Array {
+  if (inputRate === targetRate) return input;
+  const ratio = inputRate / targetRate;
+  const outLength = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcIdx = i * ratio;
+    const i0 = Math.floor(srcIdx);
+    const i1 = Math.min(i0 + 1, input.length - 1);
+    const frac = srcIdx - i0;
+    out[i] = input[i0] * (1 - frac) + input[i1] * frac;
+  }
+  return out;
+}
+
+function encodeBase64Float32(data: Float32Array): string {
+  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 function AgentIcon() {

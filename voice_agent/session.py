@@ -35,6 +35,8 @@ class TurnEvent:
     routing_reason: str = ""
     ttfa_ms: float = 0.0        # time to first audio chunk (ms)
     model_load_ms: float = 0.0  # >0 only when model was cold-loaded this turn
+    tool_calls: list = field(default_factory=list)   # tool names invoked this turn
+    tool_latency_ms: float = 0.0
 
 
 EventCallback = Callable[[TurnEvent], Awaitable[None]]
@@ -48,6 +50,7 @@ class MultiAgentSession:
         self._histories: dict[str, list] = {a.agent_id: [] for a in agents}
         self._memory = SharedMemory()
         self._stop_event = threading.Event()
+        self.tts_active = False   # True while TTS audio is actively streaming to the client
 
     def interrupt(self):
         self._stop_event.set()
@@ -115,14 +118,22 @@ class MultiAgentSession:
                 "memory_context": self._memory.context_block(),
                 "response_text": "",
                 "latency_ms": 0.0,
+                "tool_latency_ms": 0.0,
+                "tool_calls": [],
+                "tool_hops": 0,
+                "canceled": False,
+                "cancel_event": self._stop_event,
             })
 
-            if self._stop_event.is_set():
+            if state.get("canceled") or self._stop_event.is_set():
+                log.info(f"[{agent.name}] turn canceled by barge-in mid-generation")
                 await on_event(TurnEvent(kind="interrupted"))
                 return
 
             text = state["response_text"]
             llm_ms = state["latency_ms"]
+            tool_calls = state.get("tool_calls", [])
+            tool_ms = state.get("tool_latency_ms", 0.0)
             self._histories[agent.agent_id].append(AIMessage(content=text))
             last_response = (agent.name, text)
 
@@ -130,9 +141,20 @@ class MultiAgentSession:
                 None, self._memory.extract_and_store, agent.name, prompt, text
             )
 
-            await on_event(TurnEvent(kind="turn_text", agent=agent, text=text, latency_ms=llm_ms))
+            if tool_calls:
+                log.info(f"[{agent.name}] turn used tools {tool_calls} "
+                         f"(+{tool_ms:.0f}ms of {llm_ms:.0f}ms total LLM time)")
 
-            interrupted = await _stream_tts(agent, text, self._stop_event, on_event)
+            await on_event(TurnEvent(
+                kind="turn_text", agent=agent, text=text, latency_ms=llm_ms,
+                tool_calls=tool_calls, tool_latency_ms=tool_ms,
+            ))
+
+            self.tts_active = True
+            try:
+                interrupted = await _stream_tts(agent, text, self._stop_event, on_event)
+            finally:
+                self.tts_active = False
             if interrupted:
                 await on_event(TurnEvent(kind="interrupted"))
                 return
