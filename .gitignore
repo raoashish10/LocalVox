@@ -1,3 +1,6 @@
 *.pyc
 __pycache__/
 results/
+.env
+.claude
+.DS_Store
