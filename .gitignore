@@ -1,4 +1,6 @@
 *.pyc
 __pycache__/
 results/
-.venv/
+.env
+.claude
+.DS_Store
