@@ -5,8 +5,9 @@ Each agent instance is constructed with an AgentConfig and maintains
 its own conversation state. Shared memory context is injected per-invoke
 so all agents build on the same accumulated facts.
 
-Tool calling: the model can call check_order_status / lookup_account
-mid-turn (see tools.py). This is the standard LangGraph tool-calling
+Tool calling: the model can call web_search / get_current_datetime /
+calculator mid-turn (see tools.py). This is the standard
+LangGraph tool-calling
 shape — call_model -> conditional edge -> tools -> back to call_model —
 built against the raw Anthropic SDK (tool schemas converted from
 LangChain @tool functions) rather than the langchain_anthropic chat
@@ -50,6 +51,23 @@ class AgentState(TypedDict):
     tool_hops: int           # call_model<->tools round trips *this turn* (bounds the loop)
     canceled: bool           # True if a barge-in interrupted generation
     cancel_event: object     # threading.Event | None, checked for barge-in
+    on_tool_start: object    # Callable[[str], None] | None — fired the instant a tool
+                              # starts executing, so the frontend can show live status
+                              # instead of learning about tool use only after the turn ends
+
+
+def _clean_content_block(block) -> dict:
+    """Anthropic response content blocks (TextBlock/ToolUseBlock) carry
+    response-only fields (e.g. "parsed_output") that .model_dump() includes
+    but the messages input schema rejects. Round-tripping a block straight
+    back into the next request's "messages" then 400s with something like
+    "messages.N.content.0.text.parsed_output: Extra inputs are not
+    permitted" — so keep only the fields the input schema actually accepts."""
+    if block.type == "text":
+        return {"type": "text", "text": block.text}
+    if block.type == "tool_use":
+        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
+    return block.model_dump()
 
 
 def _to_anthropic_messages(messages: list[BaseMessage]) -> list[dict]:
@@ -85,8 +103,11 @@ def build_agent(config: AgentConfig):
             + "\n\nIMPORTANT: You are speaking aloud. Never use markdown, bullet points, "
             "asterisks, headers, or lists. Speak in natural, flowing sentences only. "
             "Keep responses to 1 sentence max. Be direct, punchy, no filler phrases. "
-            "You have tools available to look up real order/account data — use them "
-            "when the user references a specific order or account, otherwise just answer."
+            "You have tools: web_search for live web results, get_current_datetime for the "
+            "time or date, and calculator for math. Use them when the question clearly "
+            "benefits from real data; otherwise answer directly. When a search involves "
+            "recency (\"recent\", \"latest\", \"this week\", etc.), call get_current_datetime "
+            "alongside web_search so the search is grounded in today's actual date."
         )
 
         anthropic_msgs = _to_anthropic_messages(state["messages"])
@@ -124,7 +145,7 @@ def build_agent(config: AgentConfig):
             log.info(f"[{config.name}] LLM generation canceled mid-stream after {latency_ms:.0f}ms (barge-in)")
             return {"canceled": True, "latency_ms": state.get("latency_ms", 0.0) + latency_ms}
 
-        blocks = [b.model_dump() for b in final_message.content]
+        blocks = [_clean_content_block(b) for b in final_message.content]
         text = " ".join(b["text"] for b in blocks if b.get("type") == "text").strip()
 
         result = {
@@ -144,6 +165,7 @@ def build_agent(config: AgentConfig):
 
     def call_tools(state: AgentState) -> dict:
         cancel_event: threading.Event | None = state.get("cancel_event")
+        on_tool_start = state.get("on_tool_start")
         last = state["messages"][-1]
         blocks = last.content if isinstance(last.content, list) else []
         tool_use_blocks = [b for b in blocks if b.get("type") == "tool_use"]
@@ -153,6 +175,11 @@ def build_agent(config: AgentConfig):
             args = block.get("input", {})
             fn = TOOLS_BY_NAME.get(name)
             log.info(f"[{config.name}] tool_call {name}({args})")
+            if on_tool_start is not None:
+                try:
+                    on_tool_start(name)
+                except Exception as e:
+                    log.warning(f"[{config.name}] on_tool_start hook failed: {e}")
             if cancel_event is not None and cancel_event.is_set():
                 # Barge-in fired while tools were queued — still return a
                 # well-formed tool_result so Anthropic's message shape stays

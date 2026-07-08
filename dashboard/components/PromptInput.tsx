@@ -1,23 +1,45 @@
 "use client";
 
-import { useState, useRef, KeyboardEvent } from "react";
-
-const API = "http://localhost:8000";
+import { useState, useEffect, useRef, KeyboardEvent } from "react";
+import type { MicState } from "@/app/page";
 
 type Props = {
   onSubmit: (text: string) => void;
   disabled: boolean;
-  onInterrupt: () => void;
-  onRecordingChange?: (active: boolean) => void;
+  micState: MicState;
+  liveTranscript: string;
+  onStartDictation: () => void;
+  onStopDictation: () => void;
+  listeningEnabled: boolean;
+  onToggleListening: () => void;
 };
 
-export default function PromptInput({ onSubmit, disabled, onInterrupt, onRecordingChange }: Props) {
+export default function PromptInput({
+  onSubmit, disabled, micState, liveTranscript, onStartDictation, onStopDictation,
+  listeningEnabled, onToggleListening,
+}: Props) {
   const [value, setValue] = useState("");
-  const [listening, setListening] = useState(false);
-  const [transcribing, setTranscribing] = useState(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
   const submittingRef = useRef(false);
+
+  const listening = micState === "listening";
+  const transcribing = micState === "transcribing";
+  // Hands-free VAD listening is always on while idle — not the same as the
+  // manual dictation `listening` state above, but deserves its own visible cue
+  // instead of leaving the user to notice only a small badge in the header.
+  const handsFreeListening = listeningEnabled && !disabled && !listening && !transcribing;
+
+  // Mirror the live rolling-buffer transcript into the input while dictating.
+  useEffect(() => {
+    if (listening) setValue(liveTranscript);
+  }, [liveTranscript, listening]);
+
+  // The dictation auto-submit path (page.tsx sends the transcript straight to
+  // sendPrompt on "dictation_result") bypasses submit() below, so it never
+  // clears the box on its own — clear whenever the agent starts working on
+  // what was just sent, regardless of which path triggered it.
+  useEffect(() => {
+    if (disabled) setValue("");
+  }, [disabled]);
 
   const submit = (text?: string) => {
     const trimmed = (text ?? value).trim();
@@ -32,63 +54,12 @@ export default function PromptInput({ onSubmit, disabled, onInterrupt, onRecordi
     if (e.key === "Enter") { e.preventDefault(); submit(); }
   };
 
-  const startRecording = async () => {
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      chunksRef.current = [];
-
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : "audio/webm";
-
-      const recorder = new MediaRecorder(stream, { mimeType });
-      recorder.ondataavailable = (e) => { if (e.data.size > 0) chunksRef.current.push(e.data); };
-      recorder.onstop = async () => {
-        // Stop all tracks to release mic
-        stream.getTracks().forEach((t) => t.stop());
-        setListening(false);
-        onRecordingChange?.(false);
-        setTranscribing(true);
-        try {
-          const blob = new Blob(chunksRef.current, { type: mimeType });
-          const form = new FormData();
-          form.append("audio", blob, "recording.webm");
-          const res = await fetch(`${API}/transcribe`, { method: "POST", body: form });
-          if (res.ok) {
-            const { text } = await res.json();
-            if (text) {
-              setValue(text);
-              // small delay so user sees the transcript before auto-submit
-              setTimeout(() => submit(text), 150);
-            }
-          }
-        } catch (e) {
-          console.error("Transcription failed", e);
-        } finally {
-          setTranscribing(false);
-        }
-      };
-
-      mediaRecorderRef.current = recorder;
-      recorder.start();
-      setListening(true);
-      onRecordingChange?.(true);   // pause the barge-in mic monitor so it doesn't double-submit this utterance
-      onInterrupt(); // interrupt any playing audio when mic starts
-    } catch {
-      alert("Microphone access denied.");
-    }
-  };
-
-  const stopRecording = () => {
-    mediaRecorderRef.current?.stop();
-    mediaRecorderRef.current = null;
-  };
-
   const toggleMic = () => {
     if (listening) {
-      stopRecording();
+      onStopDictation();
     } else {
-      startRecording();
+      setValue("");
+      onStartDictation();
     }
   };
 
@@ -98,21 +69,31 @@ export default function PromptInput({ onSubmit, disabled, onInterrupt, onRecordi
     <div className={`flex gap-2 rounded-2xl border transition-colors p-2 ${
       listening ? "border-red-500/60 bg-red-950/10"
       : transcribing ? "border-yellow-500/40 bg-yellow-950/10"
+      : handsFreeListening ? "border-emerald-500/30 bg-emerald-950/5"
       : "border-gray-700 focus-within:border-indigo-500/70 bg-gray-900/60"
     }`}>
+      {/* Hands-free listening toggle — always visible so it can be paused mid-turn too */}
+      <button
+        onClick={onToggleListening}
+        title={listeningEnabled ? "Stop listening (pauses hands-free voice input and barge-in)" : "Resume listening"}
+        className="flex items-center pl-2 pr-1 shrink-0"
+      >
+        {listeningEnabled ? <ListeningWave active={handsFreeListening} /> : <MutedIcon />}
+      </button>
       <input
         type="text"
         className="flex-1 bg-transparent px-3 py-2 text-sm text-gray-100 placeholder-gray-600 focus:outline-none"
         placeholder={
-          transcribing ? "Transcribing…"
-          : listening ? "Recording…"
+          !listeningEnabled ? "Voice input paused — click the icon to resume, or type…"
+          : transcribing ? "Transcribing…"
+          : listening ? "Listening…"
           : disabled ? "Agent is responding…"
-          : "Ask something, or click the mic…"
+          : "Listening — just start talking, or type…"
         }
         value={value}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={onKey}
-        disabled={disabled || transcribing}
+        disabled={disabled || transcribing || listening}
         autoFocus
       />
 
@@ -120,7 +101,7 @@ export default function PromptInput({ onSubmit, disabled, onInterrupt, onRecordi
       <button
         onClick={toggleMic}
         disabled={transcribing}
-        title={listening ? "Stop recording" : disabled ? "Speak to interrupt" : "Speak prompt"}
+        title={listening ? "Stop dictating" : disabled ? "Speak to interrupt" : "Speak prompt"}
         className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-all border ${
           listening
             ? "bg-red-600/20 border-red-500/60 text-red-400 animate-pulse"
@@ -143,6 +124,32 @@ export default function PromptInput({ onSubmit, disabled, onInterrupt, onRecordi
         Send
       </button>
     </div>
+  );
+}
+
+function ListeningWave({ active }: { active: boolean }) {
+  return (
+    <span className="flex items-end gap-0.5 h-3.5">
+      {[0, 1, 2].map((i) => (
+        <span
+          key={i}
+          className={`w-0.5 rounded-full ${active ? "bg-emerald-500 animate-pulse" : "bg-gray-600"}`}
+          style={{ height: `${6 + i * 3}px`, animationDelay: active ? `${i * 0.2}s` : undefined }}
+        />
+      ))}
+    </span>
+  );
+}
+
+function MutedIcon() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#6b7280" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="9" y="2" width="6" height="11" rx="3"/>
+      <path d="M5 10a7 7 0 0 0 11.5 5.3M19 10a7 7 0 0 1-1.02 3.65"/>
+      <line x1="12" y1="19" x2="12" y2="22"/>
+      <line x1="8" y1="22" x2="16" y2="22"/>
+      <line x1="3" y1="3" x2="21" y2="21" stroke="#f87171"/>
+    </svg>
   );
 }
 

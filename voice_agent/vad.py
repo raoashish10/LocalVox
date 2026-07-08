@@ -43,7 +43,7 @@ def _get_model():
 class BargeInVAD:
     """Streaming speech-start/speech-end detector for one connection."""
 
-    def __init__(self, threshold: float = 0.5, min_silence_duration_ms: int = 300):
+    def __init__(self, threshold: float = 0.5, min_silence_duration_ms: int = 800):
         from silero_vad import VADIterator
         self._iterator = VADIterator(
             _get_model(),

@@ -2,5 +2,6 @@
 __pycache__/
 results/
 .env
+.venv
 .claude
 .DS_Store

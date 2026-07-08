@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 import AgentCard from "@/components/AgentCard";
 import MessageFeed from "@/components/MessageFeed";
-import SessionInput from "@/components/SessionInput";
+import SessionInput, { AgentDef } from "@/components/SessionInput";
 import PromptInput from "@/components/PromptInput";
 import StatusBar from "@/components/StatusBar";
 import Sidebar from "@/components/Sidebar";
+import ToolsBar, { ToolInfo } from "@/components/ToolsBar";
 
 export type Agent = {
   agent_id: string;
@@ -35,24 +36,30 @@ export type Message = {
 };
 
 export type SessionState = "defining" | "starting" | "ready" | "thinking" | "speaking" | "error";
+export type MicState = "idle" | "listening" | "transcribing";
 
 export type SessionEntry = {
   id: string;
   name: string;
-  agentDefs: string;       // original text used to define agents
+  agentDefs: AgentDef[];   // user-defined agent specs
   agents: Agent[];
   messages: Message[];
   state: SessionState;
   backendId: string | null; // backend session_id
   error: string;
   activeAgentId: string | null;
+  micState: MicState;
+  liveTranscript: string;   // live partial transcript while micState === "listening"
+  activeTools: string[];    // tool names currently executing this turn (live, pre-turn_text)
+  awaitingReply: boolean;   // true from "routing" until the reply bubble is flushed into messages
+  listeningEnabled: boolean; // false pauses hands-free listening AND barge-in (mic_frame gate)
 };
 
 const API = "http://localhost:8000";
 let _counter = 0;
 const uid = () => `s${++_counter}`;
 
-function makeSession(name: string, agentDefs: string): SessionEntry {
+function makeSession(name: string, agentDefs: AgentDef[]): SessionEntry {
   return {
     id: uid(),
     name,
@@ -63,6 +70,11 @@ function makeSession(name: string, agentDefs: string): SessionEntry {
     backendId: null,
     error: "",
     activeAgentId: null,
+    micState: "idle",
+    liveTranscript: "",
+    activeTools: [],
+    awaitingReply: false,
+    listeningEnabled: true,
   };
 }
 
@@ -71,6 +83,12 @@ export default function Home() {
   const [activeId, setActiveId] = useState<string | null>(null);
   // "new" means the creation form is open for a brand-new session not yet in the list
   const [creating, setCreating] = useState(false);
+  const [tools, setTools] = useState<ToolInfo[]>([]);
+
+  // Tools are global (every agent shares the same registry), so fetch once.
+  useEffect(() => {
+    fetch(`${API}/tools`).then((r) => r.json()).then(setTools).catch(() => {});
+  }, []);
 
   // Per-session refs — keyed by session id
   const wsRefs = useRef<Record<string, WebSocket>>({});
@@ -90,6 +108,7 @@ export default function Home() {
     source: MediaStreamAudioSourceNode; processor: ScriptProcessorNode;
   } | null>>({});
   const manualRecordingRefs = useRef<Record<string, boolean>>({});  // true while PromptInput's own recorder is active
+  const listeningEnabledRef = useRef<Record<string, boolean>>({});  // gates mic_frame sending; read fresh inside onaudioprocess
 
   // ── helpers scoped to a session id ──────────────────────────────────────
 
@@ -132,6 +151,32 @@ export default function Home() {
     }
   }, [stopAudio]);
 
+  // ── manual dictation (PromptInput mic button): rolling-buffer partials ──
+
+  const startDictation = useCallback((id: string) => {
+    manualRecordingRefs.current[id] = true;   // redirect the shared mic tap here
+    sendInterrupt(id);                         // interrupt any playing audio
+    updateSession(id, { micState: "listening", liveTranscript: "" });
+    const ws = wsRefs.current[id];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "dictation_start" }));
+    }
+  }, [sendInterrupt, updateSession]);
+
+  const stopDictation = useCallback((id: string) => {
+    updateSession(id, { micState: "transcribing" });
+    const ws = wsRefs.current[id];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "dictation_stop" }));
+    }
+  }, [updateSession]);
+
+  const toggleListening = useCallback((id: string) => {
+    const next = !(listeningEnabledRef.current[id] ?? true);
+    listeningEnabledRef.current[id] = next;
+    updateSession(id, { listeningEnabled: next });
+  }, [updateSession]);
+
   // ── barge-in mic monitor: continuous 16kHz PCM -> backend VAD ────────────
 
   const stopMicMonitor = useCallback((id: string) => {
@@ -156,12 +201,18 @@ export default function Home() {
       const processor = context.createScriptProcessor(2048, 1, 1);
 
       processor.onaudioprocess = (e) => {
-        if (manualRecordingRefs.current[id]) return;   // manual push-to-talk owns the mic right now
         const ws = wsRefs.current[id];
         if (!ws || ws.readyState !== WebSocket.OPEN) return;
         const input = e.inputBuffer.getChannelData(0);
         const down = downsampleTo16k(input, context.sampleRate);
-        ws.send(JSON.stringify({ type: "mic_frame", audio: encodeBase64Float32(down) }));
+        const audio = encodeBase64Float32(down);
+        // Manual push-to-talk owns the mic right now: route the same tap into
+        // the rolling-buffer dictation path instead of the barge-in VAD path.
+        const type = manualRecordingRefs.current[id] ? "dictation_frame" : "mic_frame";
+        // "Stop listening" only gates the hands-free/barge-in path — dictation
+        // (an explicit user action) keeps working even while this is off.
+        if (type === "mic_frame" && listeningEnabledRef.current[id] === false) return;
+        ws.send(JSON.stringify({ type, audio }));
       };
 
       source.connect(processor);
@@ -184,12 +235,13 @@ export default function Home() {
     stopMicMonitor(session.id);
     pendingReasonRefs.current[session.id] = "";
     pendingMsgRefs.current[session.id] = {};
+    listeningEnabledRef.current[session.id] = true;
 
     try {
       const res = await fetch(`${API}/session/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: session.agentDefs }),
+        body: JSON.stringify({ agents: session.agentDefs, session_name: session.name }),
       });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
@@ -219,7 +271,17 @@ export default function Home() {
           console.log(`[barge-in] detected — stopping playback for session ${sid}`);
           stopAudio(sid);
           sendingRef.current[sid] = false;
-          updateSession(sid, { activeAgentId: null, state: "thinking" });
+          updateSession(sid, { activeAgentId: null, state: "thinking", awaitingReply: false });
+        }
+
+        if (msg.type === "partial_transcript") {
+          updateSession(sid, { liveTranscript: msg.text });
+        }
+
+        if (msg.type === "dictation_result") {
+          manualRecordingRefs.current[sid] = false;   // resume barge-in mic monitoring
+          updateSession(sid, { micState: "idle", liveTranscript: "" });
+          if (msg.text && msg.text.trim()) sendPrompt(sid, msg.text.trim());
         }
 
         if (msg.type === "user_transcript") {
@@ -236,11 +298,17 @@ export default function Home() {
 
         if (msg.type === "routing") {
           pendingReasonRefs.current[sid] = msg.reason;
-          updateSession(sid, { state: "thinking" });
+          updateSession(sid, { state: "thinking", activeTools: [], awaitingReply: true });
         }
 
         if (msg.type === "turn_start") {
           updateSession(sid, { activeAgentId: msg.agent_id, state: "speaking" });
+        }
+
+        if (msg.type === "tool_call") {
+          setSessions((prev) => prev.map((s) =>
+            s.id === sid ? { ...s, activeTools: [...s.activeTools, msg.tool_name] } : s
+          ));
         }
 
         if (msg.type === "turn_text") {
@@ -248,6 +316,7 @@ export default function Home() {
           const msgId = `msg-${++msgCounterRef.current}`;
           const reason = pendingReasonRefs.current[sid] ?? "";
           pendingReasonRefs.current[sid] = "";
+          updateSession(sid, { activeTools: [] });
           if (!pendingMsgRefs.current[sid]) pendingMsgRefs.current[sid] = {};
           pendingMsgRefs.current[sid][msg.agent_id] = {
             id: msgId,
@@ -272,7 +341,7 @@ export default function Home() {
                     ? { ...a, ttfa_ms: msg.ttfa_ms, model_load_ms: msg.model_load_ms ?? 0 }
                     : a)
                 : s.agents;
-              return { ...s, messages: [...s.messages, buffered], agents };
+              return { ...s, messages: [...s.messages, buffered], agents, awaitingReply: false };
             }));
             delete pendingMsgRefs.current[sid][msg.agent_id];
           }
@@ -289,17 +358,17 @@ export default function Home() {
 
         if (msg.type === "interrupted") {
           sendingRef.current[sid] = false;
-          updateSession(sid, { activeAgentId: null, state: "ready" });
+          updateSession(sid, { activeAgentId: null, state: "ready", activeTools: [], awaitingReply: false });
         }
 
         if (msg.type === "no_match") {
           sendingRef.current[sid] = false;
-          updateSession(sid, { state: "ready" });
+          updateSession(sid, { state: "ready", activeTools: [], awaitingReply: false });
         }
 
         if (msg.type === "error") {
           sendingRef.current[sid] = false;
-          updateSession(sid, { error: msg.message, state: "error" });
+          updateSession(sid, { error: msg.message, state: "error", awaitingReply: false });
         }
       };
 
@@ -323,10 +392,8 @@ export default function Home() {
 
   // ── creation flow ────────────────────────────────────────────────────────
 
-  const handleCreate = useCallback(async (agentDefs: string) => {
-    // derive a short name from the first line of the definition
-    const firstLine = agentDefs.split("\n")[0].slice(0, 32) || "Session";
-    const session = makeSession(firstLine, agentDefs);
+  const handleCreate = useCallback(async (sessionName: string, agentDefs: AgentDef[]) => {
+    const session = makeSession(sessionName || agentDefs[0]?.name || "Session", agentDefs);
     setSessions((prev) => [...prev, session]);
     setActiveId(session.id);
     setCreating(false);
@@ -370,7 +437,7 @@ export default function Home() {
     const msgId = `msg-${++msgCounterRef.current}`;
     setSessions((prev) => prev.map((s) =>
       s.id === sessionId
-        ? { ...s, state: "thinking", messages: [...s.messages, {
+        ? { ...s, state: "thinking", error: "", activeTools: [], awaitingReply: true, messages: [...s.messages, {
             id: msgId, agent_id: "user", agent_name: "You",
             color: "#6b7280", text, latency_ms: 0, routing_reason: "", isUser: true,
           }]}
@@ -409,7 +476,11 @@ export default function Home() {
               </h1>
             )}
           </div>
-          {active && <StatusBar state={active.state} />}
+          {/* Only connection-level states here — "thinking"/"speaking" activity
+              shows inline in the message feed, right where the reply lands. */}
+          {active && !["thinking", "speaking"].includes(active.state) && (
+            <StatusBar state={active.state} />
+          )}
         </header>
 
         {/* Body */}
@@ -419,7 +490,7 @@ export default function Home() {
               <p className="text-xs font-medium text-gray-500 uppercase tracking-wider mb-3">
                 Define your agents
               </p>
-              <SessionInput onSubmit={handleCreate} disabled={false} />
+              <SessionInput onSubmit={handleCreate} disabled={creating && sessions.some(s => s.state === "starting")} />
             </div>
           </div>
         )}
@@ -446,16 +517,19 @@ export default function Home() {
           <>
             {/* Agent cards */}
             {active.agents.length > 0 && (
-              <div className="shrink-0 px-6 py-4 border-b border-gray-800 flex flex-wrap gap-3">
-                {active.agents.map((a) => (
-                  <AgentCard
-                    key={a.agent_id}
-                    agent={a}
-                    isActive={active.activeAgentId === a.agent_id}
-                    onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
-                    onModelChange={(agentId, modelId) => changeModel(active.id, agentId, modelId)}
-                  />
-                ))}
+              <div className="shrink-0 px-6 py-4 border-b border-gray-800 flex flex-col gap-3">
+                <div className="flex flex-wrap gap-3">
+                  {active.agents.map((a) => (
+                    <AgentCard
+                      key={a.agent_id}
+                      agent={a}
+                      isActive={active.activeAgentId === a.agent_id}
+                      onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
+                      onModelChange={(agentId, modelId) => changeModel(active.id, agentId, modelId)}
+                    />
+                  ))}
+                </div>
+                <ToolsBar tools={tools} />
               </div>
             )}
 
@@ -471,7 +545,15 @@ export default function Home() {
 
             {/* Messages */}
             <div className="flex-1 overflow-hidden">
-              <MessageFeed messages={active.messages} />
+              <MessageFeed
+                messages={active.messages}
+                pendingAgent={
+                  active.awaitingReply
+                    ? active.agents.find((a) => a.agent_id === active.activeAgentId) ?? null
+                    : null
+                }
+                activeTools={active.activeTools}
+              />
             </div>
 
             {/* Prompt */}
@@ -479,8 +561,12 @@ export default function Home() {
               <div className="shrink-0 border-t border-gray-800 px-6 py-4">
                 <PromptInput
                   onSubmit={(text) => sendPrompt(active.id, text)}
-                  onInterrupt={() => sendInterrupt(active.id)}
-                  onRecordingChange={(rec) => { manualRecordingRefs.current[active.id] = rec; }}
+                  micState={active.micState}
+                  liveTranscript={active.liveTranscript}
+                  onStartDictation={() => startDictation(active.id)}
+                  onStopDictation={() => stopDictation(active.id)}
+                  listeningEnabled={active.listeningEnabled}
+                  onToggleListening={() => toggleListening(active.id)}
                   disabled={!isReady}
                 />
               </div>

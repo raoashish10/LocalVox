@@ -3,6 +3,7 @@ FastAPI server.
 
 REST:
   GET  /models                   — list available TTS models + voices
+  GET  /tools                    — list tools every agent can call mid-turn
   POST /session/start            — parse agent definitions, return session spec
   WS   /session/{id}/stream      — bidirectional event stream
 
@@ -12,13 +13,32 @@ Client → server (WS JSON):
   {"type": "set_model", "agent_id": "...", "model_id": "..."}
   {"type": "interrupt"}
   {"type": "mic_frame", "audio": "..."(b64 float32 PCM, 16kHz mono)}
-    — continuous mic stream for barge-in VAD; sent whenever the client's
-      mic monitoring is active (see dashboard). Harmless to send at any
-      session state; the server only acts on it while TTS is playing.
+    — continuous mic stream for VAD-driven hands-free turns; sent whenever
+      the client's mic monitoring is active (see dashboard). Speech detected
+      while a turn is in flight (thinking/speaking) is a barge-in — it
+      interrupts and replaces the turn. Speech detected while idle is just
+      the user's next turn, captured and auto-submitted with no button press.
+  {"type": "dictation_start"}
+    — user pressed the mic button to dictate a prompt; resets the rolling
+      transcription buffer.
+  {"type": "dictation_frame", "audio": "..."(b64 float32 PCM, 16kHz mono)}
+    — continuous mic stream while dictating; the server re-transcribes the
+      growing buffer every ~800ms and streams back partial text so the UI
+      updates live, without waiting for the user to stop talking. VAD also
+      watches this stream and auto-finalizes ("dictation_result") the instant
+      it detects a trailing pause, so the mic doesn't have to be clicked off.
+  {"type": "dictation_stop"}
+    — user released the mic button; server runs one final transcription
+      over the full buffer and replies with "dictation_result". (Usually
+      redundant with the VAD auto-finalize above, but still the manual escape
+      hatch — and the buffer is capped at 15s regardless as a safety net.)
 
 Server → client (WS JSON):
   {"type": "routing",     "agent_id", "agent_name", "reason"}
   {"type": "turn_start",  "agent_id", "agent_name"}
+  {"type": "tool_call",   "agent_id", "agent_name", "tool_name"} — fired the instant a
+                                         tool starts executing, ahead of "turn_text"
+                                         (which carries the full list after the turn ends).
   {"type": "turn_text",   "agent_id", "agent_name", "text", "latency_ms", "tool_calls"}
   {"type": "audio_chunk", "agent_id", "audio"(b64), "ttfa_ms", "model_load_ms"}
   {"type": "audio_end",   "agent_id"}
@@ -28,6 +48,10 @@ Server → client (WS JSON):
                                          for "interrupted".
   {"type": "user_transcript", "text"} — what the barge-in speech was transcribed to,
                                          auto-submitted as the next prompt.
+  {"type": "partial_transcript", "text"} — live, still-updating transcript of the
+                                         current dictation (see "dictation_frame").
+  {"type": "dictation_result",   "text"} — final dictation transcript once the user
+                                         releases the mic button.
   {"type": "no_match",    "message"}
   {"type": "error",       "message"}
 
@@ -47,6 +71,7 @@ from contextlib import asynccontextmanager
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, UploadFile, File
+from starlette.websockets import WebSocketState
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -54,12 +79,22 @@ from orchestrator import parse_session
 from agent_factory import create_agents, AgentConfig
 from session import MultiAgentSession, TurnEvent
 from tts import MODEL_META, get_model, default_voice
+from tools import TOOLS
 from vad import BargeInVAD, SAMPLE_RATE as VAD_SAMPLE_RATE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
 MAX_BARGE_IN_BUFFER_SEC = 8.0   # force-finalize a barge-in utterance if VAD never sees trailing silence
+MIN_BARGE_IN_SPEECH_MS = 350    # confirmed-speech duration required before an in-flight turn is
+                                 # actually interrupted — filters out brief blips (e.g. the mic
+                                 # picking up the agent's own TTS onset) that VAD's own onset
+                                 # detection alone doesn't rule out
+DICTATION_PARTIAL_INTERVAL_SEC = 0.8   # min gap between rolling-buffer re-transcriptions
+DICTATION_MIN_AUDIO_SEC = 0.3           # don't bother transcribing tiny buffers
+MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open this long — an
+                                         # unbounded, mostly-silent buffer makes Whisper hallucinate
+                                         # repeated/looping text (e.g. "see that again, see that again")
 
 
 _whisper = None
@@ -71,9 +106,9 @@ def _get_whisper():
         with _whisper_lock:
             if _whisper is None:
                 from faster_whisper import WhisperModel
-                log.info("Loading Whisper base.en…")
+                log.info("Loading Whisper small.en…")
                 import time; t0 = time.perf_counter()
-                _whisper = WhisperModel("base.en", device="cpu", compute_type="int8")
+                _whisper = WhisperModel("small.en", device="cpu", compute_type="int8")
                 log.info(f"Whisper loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
     return _whisper
 
@@ -134,8 +169,16 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 _sessions: dict[str, MultiAgentSession] = {}
 
 
+class AgentDef(BaseModel):
+    name: str
+    persona: str
+
+
 class StartRequest(BaseModel):
-    text: str
+    # Direct path: caller supplies fully-specified agent definitions.
+    # Orchestrator (LLM) path is removed — personas are always user-defined.
+    agents: list[AgentDef]
+    session_name: str = ""
 
 
 class StartResponse(BaseModel):
@@ -154,6 +197,16 @@ async def list_models():
             "voices":      meta.voices,
         }
         for meta in MODEL_META.values()
+    ]
+
+
+@app.get("/tools")
+async def list_tools():
+    """Tools every agent can call mid-turn (see tools.py) — global, not
+    per-session, but exposed here so the dashboard can show what's enabled."""
+    return [
+        {"name": t.name, "description": t.description}
+        for t in TOOLS
     ]
 
 
@@ -179,15 +232,12 @@ async def transcribe(audio: UploadFile = File(...)):
 
 @app.post("/session/start", response_model=StartResponse)
 async def start_session(req: StartRequest):
-    try:
-        spec = parse_session(req.text)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    agents = create_agents(spec["agents"])
+    if not req.agents:
+        raise HTTPException(status_code=400, detail="At least one agent is required.")
+    agent_defs = [{"name": a.name, "persona": a.persona} for a in req.agents]
+    agents = create_agents(agent_defs)
     session_id = str(uuid.uuid4())[:8]
     _sessions[session_id] = MultiAgentSession(agents=agents)
-
     log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}")
     return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents])
 
@@ -204,6 +254,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
     loop = asyncio.get_event_loop()
     vad = BargeInVAD()
+    dictation_vad = BargeInVAD()   # separate hysteresis state from the barge-in `vad` above
 
     # Turn lifecycle: each turn (routing + all agents' text/TTS) runs as its own
     # background task so this handler's receive loop stays free to read
@@ -213,12 +264,22 @@ async def stream_session(websocket: WebSocket, session_id: str):
     active_turn_task: asyncio.Task | None = None
 
     # Barge-in state for this connection.
-    barge_in_pending = False   # True from the moment a barge-in fires until its
+    barge_in_pending = False   # True from the moment speech-onset is captured until its
                                  # transcript is submitted (or discarded), guards
                                  # against double-firing on rapid VAD events.
+    barge_in_confirmed = False  # True once buffered audio crosses MIN_BARGE_IN_SPEECH_MS —
+                                 # only then do we actually interrupt an in-flight turn. Without
+                                 # this, brief noise/mic echo of the agent's own TTS onset was
+                                 # enough to kill a real response before any audio played.
     buffering = False
     speech_buffer = bytearray()
     buffering_started_at = 0.0
+
+    # Rolling-buffer dictation state (manual mic button in PromptInput).
+    dictation_active = False
+    dictation_buffer = bytearray()
+    dictation_partial_inflight = False
+    dictation_last_partial_at = 0.0
 
     async def on_event(event: TurnEvent):
         try:
@@ -234,6 +295,13 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     "type": "turn_start",
                     "agent_id":   event.agent.agent_id,
                     "agent_name": event.agent.name,
+                })
+            elif event.kind == "tool_call":
+                await websocket.send_json({
+                    "type":       "tool_call",
+                    "agent_id":   event.agent.agent_id,
+                    "agent_name": event.agent.name,
+                    "tool_name":  event.text,
                 })
             elif event.kind == "turn_text":
                 await websocket.send_json({
@@ -282,23 +350,40 @@ async def stream_session(websocket: WebSocket, session_id: str):
         return active_turn_task
 
     async def handle_mic_frame(data: dict):
-        nonlocal barge_in_pending, buffering, speech_buffer, buffering_started_at, active_turn_task
+        nonlocal barge_in_pending, barge_in_confirmed, buffering, speech_buffer, buffering_started_at, active_turn_task
         audio_bytes = base64.b64decode(data.get("audio", ""))
         if not audio_bytes:
             return
         event = await loop.run_in_executor(None, vad.process_bytes, audio_bytes)
 
-        if event == "start" and session.tts_active and not barge_in_pending:
+        # VAD speech-start always begins capturing an utterance — whether that's
+        # a genuine barge-in (a turn is still in flight: thinking or speaking) or
+        # the user just starting their next turn hands-free after the agent has
+        # gone quiet. The actual interrupt is deferred until MIN_BARGE_IN_SPEECH_MS
+        # of buffered audio confirms this is real speech, not a brief blip (e.g.
+        # mic echo of the agent's own TTS onset) — see MIN_BARGE_IN_SPEECH_MS.
+        if event == "start" and not barge_in_pending:
             barge_in_pending = True
+            barge_in_confirmed = False
             buffering = True
             speech_buffer = bytearray()
             buffering_started_at = time.monotonic()
-            session.interrupt()   # sets the stop_event: in-flight LLM stream + TTS loop unwind on their own
-            log.info(f"🔴 [session {session_id}] BARGE-IN detected — stopping playback, canceling in-flight generation")
-            await websocket.send_json({"type": "barge_in"})
 
         if buffering:
             speech_buffer.extend(audio_bytes)
+
+            if not barge_in_confirmed:
+                elapsed_ms = (time.monotonic() - buffering_started_at) * 1000
+                turn_in_flight = active_turn_task is not None and not active_turn_task.done()
+                if turn_in_flight and elapsed_ms >= MIN_BARGE_IN_SPEECH_MS:
+                    barge_in_confirmed = True
+                    session.interrupt()   # sets the stop_event: in-flight LLM stream + TTS loop unwind on their own
+                    log.info(f"🔴 [session {session_id}] BARGE-IN detected — stopping playback, canceling in-flight generation")
+                    await websocket.send_json({"type": "barge_in"})
+                elif not turn_in_flight and elapsed_ms >= MIN_BARGE_IN_SPEECH_MS:
+                    barge_in_confirmed = True
+                    log.info(f"🎙️ [session {session_id}] speech detected — listening for the next turn")
+
             timed_out = (time.monotonic() - buffering_started_at) > MAX_BARGE_IN_BUFFER_SEC
             if event == "end" or timed_out:
                 if timed_out:
@@ -315,6 +400,58 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 else:
                     log.info(f"[session {session_id}] barge-in speech transcribed to nothing, ignoring")
 
+    async def finalize_dictation(reason: str):
+        nonlocal dictation_active, dictation_buffer
+        dictation_active = False
+        pcm = bytes(dictation_buffer)
+        dictation_buffer = bytearray()
+        text = await loop.run_in_executor(None, _transcribe_pcm_f32, pcm)
+        log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
+        await websocket.send_json({"type": "dictation_result", "text": text})
+
+    async def handle_dictation_frame(data: dict):
+        nonlocal dictation_active, dictation_buffer, dictation_partial_inflight, dictation_last_partial_at
+        audio_bytes = base64.b64decode(data.get("audio", ""))
+        if not audio_bytes or not dictation_active:
+            return
+        dictation_buffer.extend(audio_bytes)
+
+        vad_event = await loop.run_in_executor(None, dictation_vad.process_bytes, audio_bytes)
+        if vad_event == "end":
+            await finalize_dictation("VAD silence")
+            return
+
+        if len(dictation_buffer) >= VAD_SAMPLE_RATE * 4 * MAX_DICTATION_BUFFER_SEC:
+            log.info(f"[session {session_id}] dictation buffer hit {MAX_DICTATION_BUFFER_SEC}s cap, auto-finalizing")
+            await finalize_dictation("15s cap")
+            return
+
+        now = time.monotonic()
+        if dictation_partial_inflight or (now - dictation_last_partial_at) < DICTATION_PARTIAL_INTERVAL_SEC:
+            return
+        if len(dictation_buffer) < VAD_SAMPLE_RATE * 4 * DICTATION_MIN_AUDIO_SEC:
+            return
+
+        dictation_partial_inflight = True
+        dictation_last_partial_at = now
+        pcm_snapshot = bytes(dictation_buffer)
+
+        async def _run_partial():
+            nonlocal dictation_partial_inflight
+            try:
+                text = await loop.run_in_executor(None, _transcribe_pcm_f32, pcm_snapshot)
+                if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
+                    await websocket.send_json({"type": "partial_transcript", "text": text})
+            except Exception as e:
+                # Benign race: the client can disconnect while a partial transcription
+                # from just before "dictation_stop" is still in flight.
+                if websocket.client_state == WebSocketState.CONNECTED:
+                    log.error(f"[session {session_id}] partial transcription error: {e}")
+            finally:
+                dictation_partial_inflight = False
+
+        asyncio.create_task(_run_partial())
+
     try:
         while True:
             data = await websocket.receive_json()
@@ -325,6 +462,16 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     active_turn_task = await start_turn(prompt)
             elif msg_type == "mic_frame":
                 await handle_mic_frame(data)
+            elif msg_type == "dictation_start":
+                dictation_active = True
+                dictation_buffer = bytearray()
+                dictation_partial_inflight = False
+                dictation_last_partial_at = 0.0
+                dictation_vad.reset()
+            elif msg_type == "dictation_frame":
+                await handle_dictation_frame(data)
+            elif msg_type == "dictation_stop":
+                await finalize_dictation("manual stop")
             elif msg_type == "set_voice":
                 session.update_voice(data.get("agent_id", ""), data.get("voice", ""))
             elif msg_type == "set_model":

@@ -1,6 +1,6 @@
 # ml-infra-showcase
 
-Three projects targeting low-latency ML inference — directly relevant to production SSM/streaming work.
+Two projects targeting low-latency ML inference — directly relevant to production SSM/streaming work.
 
 ---
 
@@ -213,52 +213,6 @@ wasn't optional cleanup; barge-in cannot work at all without it.
 
 ---
 
-## 3. Streaming Inference Server (`streaming_server/`)
-
-FastAPI + WebSocket token-streaming server with KV-cache, p50/p95/p99 metrics, and a concurrency load tester.
-
-### Design
-
-- **Single model process**: model loaded once at startup, shared across all WebSocket connections via Python's GIL-released inference path
-- **KV-cache**: after the prompt is processed, only the last token is fed per step — O(1) memory growth per step
-- **Streaming**: each token is pushed over the WebSocket as it's sampled; client sees TTFT without waiting for full generation
-- **Metrics**: rolling p50/p95/p99 TTFT and end-to-end latency at `/metrics`
-
-### Wire protocol
-
-```
-Client → Server:  {"prompt": "...", "max_tokens": 200, "temperature": 0.8}
-Server → Client:  {"token": " hello", "index": 0, "step_ms": 12.3}   ← per token
-                  {"token": " world", "index": 1, "step_ms": 11.8}
-                  ...
-                  {"done": true, "total_tokens": 42, "ttft_ms": 95.2,
-                   "total_ms": 580.1, "tokens_per_sec": 72.4}
-```
-
-### Running
-
-```bash
-# Start server
-python streaming_server/server.py --model gpt2 --port 8765
-
-# Single client
-python streaming_server/client.py "Explain state space models"
-
-# Load test: 50 concurrent clients, 128 tokens each
-python streaming_server/load_test.py --clients 50 --max-tokens 128
-
-# Metrics
-curl http://localhost:8765/metrics
-```
-
-### Concurrency model
-
-The server uses a single uvicorn worker (GIL-cooperative) for the demo. For production:
-- Multiple workers behind a load balancer (each holds its own model replica)
-- Or continuous batching (à la vLLM) to multiplex requests on a single GPU
-
----
-
 ## Install
 
 ```bash
@@ -266,5 +220,5 @@ cd ml-infra-showcase
 pip install -r requirements.txt
 ```
 
-The Mamba benchmark and streaming server run without any API keys.
+The Mamba benchmark runs without any API keys.
 The voice agent additionally needs `CARTESIA_API_KEY` and `ANTHROPIC_API_KEY`.

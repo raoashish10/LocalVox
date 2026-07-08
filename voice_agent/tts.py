@@ -63,9 +63,9 @@ MODEL_META: dict[str, ModelMeta] = {
         size_mb=55,
         description="Tiny ONNX model, CPU-optimised, lowest TTFA",
         voices=[
+            {"id": "en_US-ryan-high",     "label": "Ryan (US)"},
             {"id": "en_US-lessac-medium", "label": "Lessac (US)"},
             {"id": "en_GB-alan-medium",   "label": "Alan (GB)"},
-            {"id": "en_US-ryan-high",     "label": "Ryan (US)"},
         ],
     ),
     "styletts2": ModelMeta(
@@ -225,12 +225,10 @@ class PiperModel(TTSModel):
 
     def _stream_native(self, text, voice, stop_event):
         voice_obj = _get_piper_voice(voice)
-        # synthesize_stream_raw yields raw int16 PCM bytes directly
-        for raw_bytes in voice_obj.synthesize_stream_raw(text):
+        for chunk in voice_obj.synthesize(text):
             if stop_event and stop_event.is_set():
                 return
-            audio = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-            yield audio
+            yield chunk.audio_float_array.astype(np.float32)
 
 
 # ── StyleTTS2 ─────────────────────────────────────────────────────────────────

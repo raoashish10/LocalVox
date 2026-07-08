@@ -13,9 +13,9 @@ export const MODEL_VOICES: Record<string, { id: string; label: string }[]> = {
     { id: "am_liam",    label: "Liam" },
   ],
   piper: [
+    { id: "en_US-ryan-high",     label: "Ryan (US)" },
     { id: "en_US-lessac-medium", label: "Lessac (US)" },
     { id: "en_GB-alan-medium",   label: "Alan (GB)" },
-    { id: "en_US-ryan-high",     label: "Ryan (US)" },
   ],
   styletts2: [
     { id: "default", label: "Default" },

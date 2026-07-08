@@ -10,7 +10,7 @@ const STATE_LABELS: Record<State, string> = {
   defining: "Defining",
   idle: "Ready",
   starting: "Spinning up…",
-  ready: "Listening",
+  ready: "Ready",
   thinking: "Routing…",
   speaking: "Speaking",
   error: "Error",

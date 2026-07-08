@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class TurnEvent:
-    kind: str   # routing|turn_start|turn_text|audio_chunk|audio_end|no_match|interrupted
+    kind: str   # routing|turn_start|tool_call|turn_text|audio_chunk|audio_end|no_match|interrupted
     agent: AgentConfig | None = None
     text: str = ""
     audio: bytes = b""
@@ -113,6 +113,14 @@ class MultiAgentSession:
 
             self._histories[agent.agent_id].append(HumanMessage(content=user_msg))
 
+            def on_tool_start(tool_name: str, _agent=agent) -> None:
+                # Called from a worker thread (call_tools runs off the event
+                # loop, sometimes from its own nested thread pool for parallel
+                # tool calls) — run_coroutine_threadsafe is the safe bridge back.
+                asyncio.run_coroutine_threadsafe(
+                    on_event(TurnEvent(kind="tool_call", agent=_agent, text=tool_name)), loop
+                )
+
             state = await loop.run_in_executor(None, self._graphs[agent.agent_id].invoke, {
                 "messages": self._histories[agent.agent_id],
                 "memory_context": self._memory.context_block(),
@@ -123,6 +131,7 @@ class MultiAgentSession:
                 "tool_hops": 0,
                 "canceled": False,
                 "cancel_event": self._stop_event,
+                "on_tool_start": on_tool_start,
             })
 
             if state.get("canceled") or self._stop_event.is_set():

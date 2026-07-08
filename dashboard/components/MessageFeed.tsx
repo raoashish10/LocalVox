@@ -1,20 +1,29 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { Message } from "@/app/page";
+import { Message, Agent } from "@/app/page";
+import { TOOL_ICONS } from "@/components/ToolsBar";
+
+const TOOL_LABELS: Record<string, string> = {
+  web_search: "Searching the web",
+  get_current_datetime: "Checking the time",
+  calculator: "Calculating",
+};
 
 type Props = {
   messages: Message[];
+  pendingAgent: Agent | null;   // set while waiting on a reply — renders a live typing/status bubble
+  activeTools: string[];
 };
 
-export default function MessageFeed({ messages }: Props) {
+export default function MessageFeed({ messages, pendingAgent, activeTools }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  }, [messages, pendingAgent, activeTools]);
 
-  if (messages.length === 0) {
+  if (messages.length === 0 && !pendingAgent) {
     return (
       <div className="h-full flex items-center justify-center text-gray-600 text-sm">
         Conversation will appear here
@@ -31,7 +40,56 @@ export default function MessageFeed({ messages }: Props) {
           <AgentMessage key={msg.id} msg={msg} />
         )
       )}
+      {pendingAgent && <PendingReply agent={pendingAgent} activeTools={activeTools} />}
       <div ref={bottomRef} />
+    </div>
+  );
+}
+
+function PendingReply({ agent, activeTools }: { agent: Agent; activeTools: string[] }) {
+  return (
+    <div className="flex gap-3 items-start animate-in fade-in duration-300">
+      <div
+        className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white shrink-0 mt-0.5"
+        style={{ backgroundColor: agent.color }}
+      >
+        {agent.name[0].toUpperCase()}
+      </div>
+
+      <div className="flex-1 min-w-0">
+        <div className="flex items-baseline gap-2 mb-1">
+          <span className="text-sm font-medium" style={{ color: agent.color }}>
+            {agent.name}
+          </span>
+        </div>
+
+        {activeTools.length > 0 ? (
+          <div className="flex flex-wrap gap-1.5">
+            {activeTools.map((name, i) => (
+              <span
+                key={`${name}-${i}`}
+                className="flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 animate-pulse"
+              >
+                <span>{TOOL_ICONS[name] ?? "🛠️"}</span>
+                {TOOL_LABELS[name] ?? name}…
+              </span>
+            ))}
+          </div>
+        ) : (
+          <div
+            className="inline-flex items-center gap-1 px-4 py-3 rounded-2xl rounded-tl-sm"
+            style={{ backgroundColor: `${agent.color}18`, border: `1px solid ${agent.color}30` }}
+          >
+            {[0, 1, 2].map((i) => (
+              <span
+                key={i}
+                className="w-1.5 h-1.5 rounded-full animate-bounce"
+                style={{ backgroundColor: agent.color, animationDelay: `${i * 0.15}s` }}
+              />
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
