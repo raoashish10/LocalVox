@@ -81,6 +81,7 @@ import os
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
 import numpy as np
@@ -110,6 +111,15 @@ MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open 
                                          # unbounded, mostly-silent buffer makes Whisper hallucinate
                                          # repeated/looping text (e.g. "see that again, see that again")
 
+
+# Whisper transcription is CPU-bound and can hold a worker for ~1s+. Running
+# it on the default executor (shared with real-time VAD frame processing)
+# lets a burst of transcriptions starve VAD — barge-in detection lags or
+# gets missed entirely right when responsiveness matters most. A dedicated
+# single-worker pool isolates the real-time control path from bursty STT
+# compute, and its single worker naturally serializes transcriptions so
+# partials can't pile up and thrash CPU either.
+_whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
 
 _whisper = None
 _whisper_lock = threading.Lock()
@@ -158,16 +168,65 @@ def _warm_models():
     threading.Thread(target=_load_vad, daemon=True, name="warmup-vad").start()
 
 
+# Whisper's well-documented failure mode: fed a near-silent or noisy buffer,
+# it can produce a short, fluent-sounding phrase that nobody actually said
+# ("thank you", "you", "bye") instead of returning nothing. These specific
+# phrases are also a case where Whisper's hallucinations tend to be
+# deceptively CONFIDENT (they're extremely common in its training data —
+# video outros etc. — so it produces them fluently even from near-silence),
+# which is exactly why avg_logprob/no_speech_prob alone don't reliably catch
+# them. But a real, clearly-spoken "thank you" must not get swallowed by
+# this — so a denylist match only rejects when combined with a *softer*
+# secondary confidence signal below, never as a standalone reject.
+_HALLUCINATION_DENYLIST = {
+    "thank you", "thanks for watching", "you", "bye", "so", "okay", "", ".",
+}
+_DENYLIST_NO_SPEECH_FLOOR = 0.3   # softer than the hard 0.6 reject above
+_DENYLIST_LOGPROB_CEILING = -0.5  # softer than the hard -1.0 reject above
+
+
 def _transcribe_pcm_f32(pcm_bytes: bytes) -> str:
     """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in
     mic stream. Same Whisper model as /transcribe, just fed an in-memory
-    array instead of an uploaded file."""
+    array instead of an uploaded file.
+
+    Rejects likely hallucinations using segment-level confidence metadata
+    (no_speech_prob, avg_logprob, compression_ratio) plus a denylist, rather
+    than trusting every transcript Whisper hands back — a long, mostly-silent
+    buffer can otherwise produce a confident-sounding phrase no one said."""
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
     if len(audio) < VAD_SAMPLE_RATE * 0.2:
         return ""   # too short to be a real utterance
     model = _get_whisper()
-    segments, _ = model.transcribe(audio, language="en", vad_filter=True)
-    return " ".join(s.text.strip() for s in segments).strip()
+    segments, _ = model.transcribe(
+        audio, language="en", vad_filter=True, condition_on_previous_text=False,
+    )
+    segments = list(segments)
+    if not segments:
+        return ""
+
+    text = " ".join(s.text.strip() for s in segments).strip()
+    avg_no_speech = sum(s.no_speech_prob for s in segments) / len(segments)
+    avg_logprob = sum(s.avg_logprob for s in segments) / len(segments)
+    max_compression = max(s.compression_ratio for s in segments)
+
+    if avg_no_speech > 0.6:
+        log.info(f"[whisper] rejected (no_speech_prob={avg_no_speech:.2f}): {text!r}")
+        return ""
+    if avg_logprob < -1.0:
+        log.info(f"[whisper] rejected (avg_logprob={avg_logprob:.2f}): {text!r}")
+        return ""
+    if max_compression > 2.4:
+        log.info(f"[whisper] rejected (compression_ratio={max_compression:.2f}): {text!r}")
+        return ""
+    if text.lower().strip(" .!?") in _HALLUCINATION_DENYLIST:
+        if avg_no_speech > _DENYLIST_NO_SPEECH_FLOOR or avg_logprob < _DENYLIST_LOGPROB_CEILING:
+            log.info(f"[whisper] rejected (denylist, no_speech={avg_no_speech:.2f}, "
+                      f"logprob={avg_logprob:.2f}): {text!r}")
+            return ""
+        # Confident despite being a short/common phrase — genuinely said, keep it.
+
+    return text
 
 
 @asynccontextmanager
@@ -234,9 +293,16 @@ async def transcribe(audio: UploadFile = File(...)):
         tmp_path = f.name
     try:
         t0 = time.perf_counter()
-        model = _get_whisper()
-        segments, _ = model.transcribe(tmp_path, language="en", vad_filter=True)
-        text = " ".join(s.text.strip() for s in segments).strip()
+
+        def _run():
+            model = _get_whisper()
+            segments, _ = model.transcribe(tmp_path, language="en", vad_filter=True)
+            return " ".join(s.text.strip() for s in segments).strip()
+
+        # Off the event loop and off Whisper's own dedicated executor — a
+        # direct call here previously blocked every other request (WS turns,
+        # VAD frames, everything) for the full transcription duration.
+        text = await asyncio.get_event_loop().run_in_executor(_whisper_executor, _run)
         elapsed = (time.perf_counter() - t0) * 1000
         log.info(f"Whisper transcribed in {elapsed:.0f}ms: {text!r}")
         return {"text": text, "latency_ms": round(elapsed, 1)}
@@ -375,7 +441,10 @@ async def stream_session(websocket: WebSocket, session_id: str):
         audio_bytes = base64.b64decode(data.get("audio", ""))
         if not audio_bytes:
             return
-        event = await loop.run_in_executor(None, vad.process_bytes, audio_bytes)
+        # Silero ONNX on a 32ms frame is sub-millisecond — call it inline rather
+        # than paying a thread-hop, and so it never contends with Whisper for a
+        # worker (see _whisper_executor).
+        event = vad.process_bytes(audio_bytes)
 
         # VAD speech-start always begins capturing an utterance — whether that's
         # a genuine barge-in (a turn is still in flight: thinking or speaking) or
@@ -412,7 +481,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 buffering = False
                 pcm = bytes(speech_buffer)
                 speech_buffer = bytearray()
-                transcript = await loop.run_in_executor(None, _transcribe_pcm_f32, pcm)
+                transcript = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm)
                 barge_in_pending = False
                 if transcript.strip():
                     log.info(f"[session {session_id}] barge-in transcript: '{transcript}'")
@@ -426,7 +495,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         dictation_active = False
         pcm = bytes(dictation_buffer)
         dictation_buffer = bytearray()
-        text = await loop.run_in_executor(None, _transcribe_pcm_f32, pcm)
+        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm)
         log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
         await websocket.send_json({"type": "dictation_result", "text": text})
 
@@ -437,7 +506,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
             return
         dictation_buffer.extend(audio_bytes)
 
-        vad_event = await loop.run_in_executor(None, dictation_vad.process_bytes, audio_bytes)
+        vad_event = dictation_vad.process_bytes(audio_bytes)   # sub-ms, no executor needed
         if vad_event == "end":
             await finalize_dictation("VAD silence")
             return
@@ -460,7 +529,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         async def _run_partial():
             nonlocal dictation_partial_inflight
             try:
-                text = await loop.run_in_executor(None, _transcribe_pcm_f32, pcm_snapshot)
+                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot)
                 if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
                     await websocket.send_json({"type": "partial_transcript", "text": text})
             except Exception as e:
