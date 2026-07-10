@@ -144,7 +144,7 @@ def build_agent(config: AgentConfig):
             + memory_block
             + "\n\nIMPORTANT: You are speaking aloud. Never use markdown, bullet points, "
             "asterisks, headers, or lists. Speak in natural, flowing sentences only. "
-            "Keep responses to 1 sentence max. Be direct, punchy, no filler phrases. "
+            "Keep responses to 2-4 short sentences. Be direct, punchy, no filler phrases. "
             "You have tools: web_search for live web results, get_current_datetime for the "
             "time or date, and calculator for math. Use them when the question clearly "
             "benefits from real data; otherwise answer directly. When a search involves "
