@@ -39,9 +39,23 @@ Server → client (WS JSON):
   {"type": "tool_call",   "agent_id", "agent_name", "tool_name"} — fired the instant a
                                          tool starts executing, ahead of "turn_text"
                                          (which carries the full list after the turn ends).
+  {"type": "text_chunk",  "agent_id", "agent_name", "text"} — one complete sentence, sent
+                                         the instant the LLM finishes generating it — before
+                                         its TTS audio exists, let alone the rest of the
+                                         response. Fires multiple times per turn; append each
+                                         to the agent's in-progress message bubble.
   {"type": "turn_text",   "agent_id", "agent_name", "text", "latency_ms", "tool_calls"}
-  {"type": "audio_chunk", "agent_id", "audio"(b64), "ttfa_ms", "model_load_ms"}
-  {"type": "audio_end",   "agent_id"}
+                                       — sent once, after all of the turn's "text_chunk"s (but
+                                         not necessarily all of its audio, which may still be
+                                         streaming). Carries the full text again plus metadata
+                                         (latency, tool badges) for the message history — not
+                                         meant to (re)create the bubble.
+  {"type": "audio_chunk", "agent_id", "audio"(b64), "ttfa_ms", "model_load_ms"} — one TTS
+                                         chunk of one sentence; fires many times per turn now
+                                         (multiple sentences × multiple audio chunks each).
+                                         ttfa_ms/model_load_ms are only nonzero on the very
+                                         first audio chunk of the whole turn.
+  {"type": "audio_end",   "agent_id"} — all sentences for this turn have finished playing.
   {"type": "interrupted"}
   {"type": "barge_in"}                — user started speaking during TTS playback;
                                          stop audio playback immediately, don't wait
@@ -302,6 +316,13 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     "agent_id":   event.agent.agent_id,
                     "agent_name": event.agent.name,
                     "tool_name":  event.text,
+                })
+            elif event.kind == "text_chunk":
+                await websocket.send_json({
+                    "type":       "text_chunk",
+                    "agent_id":   event.agent.agent_id,
+                    "agent_name": event.agent.name,
+                    "text":       event.text,
                 })
             elif event.kind == "turn_text":
                 await websocket.send_json({

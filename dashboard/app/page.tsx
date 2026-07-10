@@ -97,7 +97,11 @@ export default function Home() {
   const nextPlayTimeRefs = useRef<Record<string, number>>({});
   const msgCounterRef = useRef(0);
   const pendingReasonRefs = useRef<Record<string, string>>({});
-  const pendingMsgRefs = useRef<Record<string, Record<string, Message>>>({});
+  // Tracks the message id currently being built for (session, agent) this
+  // turn — "text_chunk" creates it on the first sentence and appends on
+  // subsequent ones; "turn_text" updates the same message in place with
+  // final metadata. Cleared on "turn_start" so the next turn starts fresh.
+  const activeMsgIdRefs = useRef<Record<string, Record<string, string>>>({});
   const agentMapRefs = useRef<Record<string, Record<string, Agent>>>({});
 
   // Barge-in mic monitor — a separate always-on mic tap (independent of the
@@ -234,7 +238,7 @@ export default function Home() {
     stopAudio(session.id);
     stopMicMonitor(session.id);
     pendingReasonRefs.current[session.id] = "";
-    pendingMsgRefs.current[session.id] = {};
+    activeMsgIdRefs.current[session.id] = {};
     listeningEnabledRef.current[session.id] = true;
 
     try {
@@ -288,7 +292,7 @@ export default function Home() {
           const msgId = `msg-${++msgCounterRef.current}`;
           setSessions((prev) => prev.map((s) =>
             s.id === sid
-              ? { ...s, messages: [...s.messages, {
+              ? { ...s, liveTranscript: "", messages: [...s.messages, {
                   id: msgId, agent_id: "user", agent_name: "You",
                   color: "#6b7280", text: msg.text, latency_ms: 0, routing_reason: "", isUser: true,
                 }]}
@@ -302,6 +306,7 @@ export default function Home() {
         }
 
         if (msg.type === "turn_start") {
+          if (activeMsgIdRefs.current[sid]) delete activeMsgIdRefs.current[sid][msg.agent_id];
           updateSession(sid, { activeAgentId: msg.agent_id, state: "speaking" });
         }
 
@@ -311,39 +316,65 @@ export default function Home() {
           ));
         }
 
+        if (msg.type === "text_chunk") {
+          const perSession = activeMsgIdRefs.current[sid] ?? (activeMsgIdRefs.current[sid] = {});
+          const existingId = perSession[msg.agent_id];
+
+          if (!existingId) {
+            // First sentence of this agent's turn — create the bubble now,
+            // well before any audio exists, instead of waiting for audio_chunk.
+            const agent = agentMapRefs.current[sid]?.[msg.agent_id];
+            const msgId = `msg-${++msgCounterRef.current}`;
+            perSession[msg.agent_id] = msgId;
+            const reason = pendingReasonRefs.current[sid] ?? "";
+            pendingReasonRefs.current[sid] = "";
+            setSessions((prev) => prev.map((s) =>
+              s.id === sid
+                ? { ...s, activeTools: [], awaitingReply: false, messages: [...s.messages, {
+                    id: msgId, agent_id: msg.agent_id, agent_name: msg.agent_name,
+                    color: agent?.color ?? "#6366f1", text: msg.text, latency_ms: 0,
+                    routing_reason: reason, tool_calls: [],
+                  }] }
+                : s
+            ));
+          } else {
+            setSessions((prev) => prev.map((s) =>
+              s.id === sid
+                ? { ...s, messages: s.messages.map((m) =>
+                    m.id === existingId ? { ...m, text: `${m.text} ${msg.text}` } : m
+                  ) }
+                : s
+            ));
+          }
+        }
+
         if (msg.type === "turn_text") {
-          const agent = agentMapRefs.current[sid]?.[msg.agent_id];
-          const msgId = `msg-${++msgCounterRef.current}`;
-          const reason = pendingReasonRefs.current[sid] ?? "";
-          pendingReasonRefs.current[sid] = "";
-          updateSession(sid, { activeTools: [] });
-          if (!pendingMsgRefs.current[sid]) pendingMsgRefs.current[sid] = {};
-          pendingMsgRefs.current[sid][msg.agent_id] = {
-            id: msgId,
-            agent_id: msg.agent_id,
-            agent_name: msg.agent_name,
-            color: agent?.color ?? "#6366f1",
-            text: msg.text,
-            latency_ms: msg.latency_ms,
-            routing_reason: reason,
-            tool_calls: msg.tool_calls ?? [],
-          };
+          // Final metadata (latency, tool badges) for the bubble "text_chunk"
+          // already created — also re-syncs .text in case of any drift, but
+          // doesn't create a new message or wait for audio.
+          const existingId = activeMsgIdRefs.current[sid]?.[msg.agent_id];
+          if (existingId) {
+            setSessions((prev) => prev.map((s) =>
+              s.id === sid
+                ? { ...s, messages: s.messages.map((m) =>
+                    m.id === existingId
+                      ? { ...m, text: msg.text, latency_ms: msg.latency_ms, tool_calls: msg.tool_calls ?? [] }
+                      : m
+                  ) }
+                : s
+            ));
+          }
         }
 
         if (msg.type === "audio_chunk") {
-          const buffered = pendingMsgRefs.current[sid]?.[msg.agent_id];
-          // Flush buffered text message and update TTFA metrics on first chunk
-          if (buffered) {
-            setSessions((prev) => prev.map((s) => {
-              if (s.id !== sid) return s;
-              const agents = msg.ttfa_ms > 0
-                ? s.agents.map((a) => a.agent_id === msg.agent_id
+          if (msg.ttfa_ms > 0) {
+            setSessions((prev) => prev.map((s) =>
+              s.id === sid
+                ? { ...s, agents: s.agents.map((a) => a.agent_id === msg.agent_id
                     ? { ...a, ttfa_ms: msg.ttfa_ms, model_load_ms: msg.model_load_ms ?? 0 }
-                    : a)
-                : s.agents;
-              return { ...s, messages: [...s.messages, buffered], agents, awaitingReply: false };
-            }));
-            delete pendingMsgRefs.current[sid][msg.agent_id];
+                    : a) }
+                : s
+            ));
           }
           const raw = atob(msg.audio);
           const bytes = new Uint8Array(raw.length);

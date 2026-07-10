@@ -20,10 +20,19 @@ events. If it's set (barge-in fired mid-generation), the stream is closed
 immediately and the node returns a "canceled" result instead of text —
 this is what lets a barge-in actually tear down the in-flight Anthropic
 request instead of just ignoring its result once it eventually finishes.
+
+Sentence-chunked streaming: call_model also splits the streaming text into
+complete sentences as they arrive (see _split_sentences) and fires
+state["on_text_chunk"] for each one, instead of only exposing the full
+response once generation finishes. session.py uses this to start
+synthesizing + playing TTS audio for sentence 1 while the model is still
+generating sentence 2 — the whole point being that perceived latency is
+"time to first audio", not "time to full response".
 """
 
 import logging
 import os
+import re
 import threading
 import time
 from typing import Annotated, TypedDict
@@ -54,6 +63,30 @@ class AgentState(TypedDict):
     on_tool_start: object    # Callable[[str], None] | None — fired the instant a tool
                               # starts executing, so the frontend can show live status
                               # instead of learning about tool use only after the turn ends
+    on_text_chunk: object    # Callable[[str], None] | None — fired once per complete
+                              # sentence as the model streams it, so TTS can start on
+                              # sentence 1 before sentence 2 has even been generated
+
+
+_SENTENCE_BOUNDARY = re.compile(r'(?<!\d)[.!?]\s+')
+
+
+def _split_sentences(buffer: str) -> tuple[list[str], str]:
+    """Split a growing text buffer into complete sentences plus a leftover
+    remainder. Only matches punctuation already followed by whitespace in the
+    buffer — never at the buffer's current end, since more text may still be
+    streaming in — so the caller must do one final flush of the remainder
+    once the stream actually ends. Skips periods preceded by a digit so
+    decimals (e.g. "2.5") don't get split mid-number."""
+    chunks = []
+    start = 0
+    for m in _SENTENCE_BOUNDARY.finditer(buffer):
+        end = m.end()
+        chunk = buffer[start:end].strip()
+        if chunk:
+            chunks.append(chunk)
+        start = end
+    return chunks, buffer[start:]
 
 
 def _clean_content_block(block) -> dict:
@@ -96,6 +129,15 @@ def build_agent(config: AgentConfig):
             log.info(f"[{config.name}] skipping LLM call — already canceled")
             return {"canceled": True}
 
+        on_text_chunk = state.get("on_text_chunk")
+
+        def _emit_chunk(chunk: str):
+            if chunk and on_text_chunk is not None:
+                try:
+                    on_text_chunk(chunk)
+                except Exception as e:
+                    log.warning(f"[{config.name}] on_text_chunk hook failed: {e}")
+
         memory_block = state.get("memory_context", "")
         system = (
             config.persona
@@ -115,6 +157,7 @@ def build_agent(config: AgentConfig):
         t0 = time.perf_counter()
         canceled = False
         final_message = None
+        text_buffer = ""
         try:
             with client.messages.stream(
                 model=CLAUDE_MODEL,
@@ -123,14 +166,20 @@ def build_agent(config: AgentConfig):
                 messages=anthropic_msgs,
                 tools=ANTHROPIC_TOOL_SCHEMAS,
             ) as stream:
-                for _event in stream:
+                for event in stream:
                     if cancel_event is not None and cancel_event.is_set():
                         canceled = True
                         break
+                    if event.type == "text":
+                        text_buffer += event.text
+                        chunks, text_buffer = _split_sentences(text_buffer)
+                        for chunk in chunks:
+                            _emit_chunk(chunk)
                 if canceled:
                     stream.close()   # tear down the HTTP connection now, don't let it run to completion
                 else:
                     final_message = stream.get_final_message()
+                    _emit_chunk(text_buffer.strip())   # flush trailing partial sentence
         except Exception as e:
             log.error(f"[{config.name}] LLM call failed: {e}")
             return {

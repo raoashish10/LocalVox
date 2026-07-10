@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class TurnEvent:
-    kind: str   # routing|turn_start|tool_call|turn_text|audio_chunk|audio_end|no_match|interrupted
+    kind: str   # routing|turn_start|tool_call|text_chunk|turn_text|audio_chunk|audio_end|no_match|interrupted
     agent: AgentConfig | None = None
     text: str = ""
     audio: bytes = b""
@@ -121,21 +121,53 @@ class MultiAgentSession:
                     on_event(TurnEvent(kind="tool_call", agent=_agent, text=tool_name)), loop
                 )
 
-            state = await loop.run_in_executor(None, self._graphs[agent.agent_id].invoke, {
-                "messages": self._histories[agent.agent_id],
-                "memory_context": self._memory.context_block(),
-                "response_text": "",
-                "latency_ms": 0.0,
-                "tool_latency_ms": 0.0,
-                "tool_calls": [],
-                "tool_hops": 0,
-                "canceled": False,
-                "cancel_event": self._stop_event,
-                "on_tool_start": on_tool_start,
-            })
+            # Sentence-chunk pipeline: call_model (invoked in a background thread
+            # below) pushes each completed sentence into this queue the instant
+            # it's generated. _stream_tts_chunks, running concurrently as its own
+            # task, synthesizes + streams TTS for each chunk in arrival order —
+            # audio for sentence 1 can already be playing while the LLM is still
+            # generating sentence 2, instead of waiting for the full response.
+            chunk_queue: asyncio.Queue[str | None] = asyncio.Queue()
+
+            def on_text_chunk(chunk_text: str, _agent=agent) -> None:
+                # "text_chunk" dispatches the instant the sentence is generated —
+                # deliberately NOT paced by _stream_tts_chunks's consumer loop,
+                # since that loop blocks on (slow) TTS synthesis per chunk. If
+                # text dispatch waited on that loop, a later "turn_text" (sent
+                # as soon as the LLM result is known, which is fast) could race
+                # ahead of still-undispatched text_chunks and arrive first —
+                # and the client, having already applied turn_text's full text,
+                # would then wrongly re-append those late chunks on top of it.
+                asyncio.run_coroutine_threadsafe(
+                    on_event(TurnEvent(kind="text_chunk", agent=_agent, text=chunk_text)), loop
+                )
+                loop.call_soon_threadsafe(chunk_queue.put_nowait, chunk_text)
+
+            self.tts_active = True
+            tts_task = asyncio.create_task(
+                _stream_tts_chunks(agent, chunk_queue, self._stop_event, on_event)
+            )
+            try:
+                state = await loop.run_in_executor(None, self._graphs[agent.agent_id].invoke, {
+                    "messages": self._histories[agent.agent_id],
+                    "memory_context": self._memory.context_block(),
+                    "response_text": "",
+                    "latency_ms": 0.0,
+                    "tool_latency_ms": 0.0,
+                    "tool_calls": [],
+                    "tool_hops": 0,
+                    "canceled": False,
+                    "cancel_event": self._stop_event,
+                    "on_tool_start": on_tool_start,
+                    "on_text_chunk": on_text_chunk,
+                })
+            finally:
+                await chunk_queue.put(None)   # sentinel: no more sentences this turn
 
             if state.get("canceled") or self._stop_event.is_set():
                 log.info(f"[{agent.name}] turn canceled by barge-in mid-generation")
+                await tts_task
+                self.tts_active = False
                 await on_event(TurnEvent(kind="interrupted"))
                 return
 
@@ -146,7 +178,13 @@ class MultiAgentSession:
             self._histories[agent.agent_id].append(AIMessage(content=text))
             last_response = (agent.name, text)
 
-            await loop.run_in_executor(
+            # Fire-and-forget: extract_and_store makes its own Anthropic call,
+            # and blocking turn_text on it meant a fast reply could sit waiting
+            # on an invisible background API call the user has no reason to
+            # wait for — memory doesn't need to be ready before "turn_text" is.
+            # run_in_executor already returns a Future (not a coroutine), so it
+            # schedules on its own without needing create_task/await.
+            loop.run_in_executor(
                 None, self._memory.extract_and_store, agent.name, prompt, text
             )
 
@@ -154,76 +192,97 @@ class MultiAgentSession:
                 log.info(f"[{agent.name}] turn used tools {tool_calls} "
                          f"(+{tool_ms:.0f}ms of {llm_ms:.0f}ms total LLM time)")
 
+            # Full text + metadata for history/logging/tool badges, sent as soon
+            # as the LLM result is known — the actual words already reached the
+            # client via "text_chunk" events, so this doesn't wait for the
+            # (possibly still-streaming) audio to finish.
             await on_event(TurnEvent(
                 kind="turn_text", agent=agent, text=text, latency_ms=llm_ms,
                 tool_calls=tool_calls, tool_latency_ms=tool_ms,
             ))
 
-            self.tts_active = True
-            try:
-                interrupted = await _stream_tts(agent, text, self._stop_event, on_event)
-            finally:
-                self.tts_active = False
-            if interrupted:
+            tts_interrupted = await tts_task   # audio may still be streaming — let it finish
+            self.tts_active = False
+
+            if tts_interrupted:
                 await on_event(TurnEvent(kind="interrupted"))
                 return
 
 
-async def _stream_tts(agent: AgentConfig, text: str,
-                      stop_event: threading.Event,
-                      on_event: EventCallback) -> bool:
-    """Stream TTS chunks, emitting ttfa_ms on first chunk and model_load_ms if cold-loaded."""
+async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str | None]",
+                              stop_event: threading.Event,
+                              on_event: EventCallback) -> bool:
+    """Consume sentence-text chunks as the LLM generates them (queued by
+    on_text_chunk, which also dispatches "text_chunk" to the client directly —
+    this loop is audio-only) and synthesize + stream TTS for each chunk in
+    arrival order. Runs concurrently with the LLM still generating later
+    sentences, so ttfa_ms measures time-to-first-sentence-audio rather than
+    time-to-full-response-audio."""
     from tts import get_model, get_load_stats
 
     model_id = agent.model_id
-    stats_before = get_load_stats(model_id)
-    was_loaded = stats_before.loaded
-
     tts_model = get_model(model_id)
     loop = asyncio.get_event_loop()
-    chunk_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+    stats_before = get_load_stats(model_id)
+    was_loaded = stats_before.loaded
     t_start = time.perf_counter()
-
-    def _generate():
-        try:
-            for chunk in tts_model.stream(text, agent.voice_id, stop_event=stop_event):
-                loop.call_soon_threadsafe(chunk_queue.put_nowait, chunk)
-            loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
-        except Exception as e:
-            log.error(f"TTS generation error [{model_id}]: {e}")
-            loop.call_soon_threadsafe(chunk_queue.put_nowait, None)
-
-    threading.Thread(target=_generate, daemon=True).start()
-
-    first = True
+    first_audio = True
     interrupted = False
 
     while True:
-        chunk = await chunk_queue.get()
-        if chunk is None:
+        chunk_text = await chunk_queue.get()
+        if chunk_text is None:   # sentinel: LLM is done generating this turn
             break
         if stop_event.is_set():
             interrupted = True
             break
 
-        ttfa = 0.0
-        load_ms = 0.0
-        if first:
-            ttfa = (time.perf_counter() - t_start) * 1000
-            stats_after = get_load_stats(model_id)
-            if not was_loaded and stats_after.loaded:
-                load_ms = stats_after.load_ms
-            log.info(f"[{agent.name}/{model_id}] TTFA {ttfa:.0f}ms" +
-                     (f"  cold-load {load_ms:.0f}ms" if load_ms else ""))
-            first = False
+        # "text_chunk" already dispatched from on_text_chunk (session.py's
+        # handle_prompt) the instant this sentence was generated — this loop
+        # only handles audio, which lags behind on its own pace.
+        audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
 
-        await on_event(TurnEvent(
-            kind="audio_chunk",
-            agent=agent,
-            audio=chunk,
-            ttfa_ms=ttfa,
-            model_load_ms=load_ms,
-        ))
+        def _generate(text=chunk_text):
+            try:
+                for piece in tts_model.stream(text, agent.voice_id, stop_event=stop_event):
+                    loop.call_soon_threadsafe(audio_queue.put_nowait, piece)
+            except Exception as e:
+                log.error(f"TTS generation error [{model_id}]: {e}")
+            finally:
+                loop.call_soon_threadsafe(audio_queue.put_nowait, None)
+
+        threading.Thread(target=_generate, daemon=True).start()
+
+        while True:
+            audio = await audio_queue.get()
+            if audio is None:
+                break
+            if stop_event.is_set():
+                interrupted = True
+                break
+
+            ttfa = 0.0
+            load_ms = 0.0
+            if first_audio:
+                ttfa = (time.perf_counter() - t_start) * 1000
+                stats_after = get_load_stats(model_id)
+                if not was_loaded and stats_after.loaded:
+                    load_ms = stats_after.load_ms
+                log.info(f"[{agent.name}/{model_id}] TTFA {ttfa:.0f}ms" +
+                         (f"  cold-load {load_ms:.0f}ms" if load_ms else ""))
+                first_audio = False
+
+            await on_event(TurnEvent(
+                kind="audio_chunk",
+                agent=agent,
+                audio=audio,
+                ttfa_ms=ttfa,
+                model_load_ms=load_ms,
+            ))
+
+        if interrupted:
+            break
 
     if not interrupted:
         await on_event(TurnEvent(kind="audio_end", agent=agent))
