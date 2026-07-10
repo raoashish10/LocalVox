@@ -18,6 +18,10 @@ Client → server (WS JSON):
       while a turn is in flight (thinking/speaking) is a barge-in — it
       interrupts and replaces the turn. Speech detected while idle is just
       the user's next turn, captured and auto-submitted with no button press.
+      Once confirmed (see MIN_BARGE_IN_SPEECH_MS), the growing buffer is also
+      re-transcribed every ~800ms and streamed back as "partial_transcript",
+      same live-updating behavior as dictation — finalized into
+      "user_transcript" once VAD sees trailing silence.
   {"type": "dictation_start"}
     — user pressed the mic button to dictate a prompt; resets the rolling
       transcription buffer.
@@ -63,7 +67,8 @@ Server → client (WS JSON):
   {"type": "user_transcript", "text"} — what the barge-in speech was transcribed to,
                                          auto-submitted as the next prompt.
   {"type": "partial_transcript", "text"} — live, still-updating transcript of the
-                                         current dictation (see "dictation_frame").
+                                         current dictation or hands-free/barge-in speech
+                                         (see "dictation_frame" and "mic_frame").
   {"type": "dictation_result",   "text"} — final dictation transcript once the user
                                          releases the mic button.
   {"type": "no_match",    "message"}
@@ -354,6 +359,8 @@ async def stream_session(websocket: WebSocket, session_id: str):
     buffering = False
     speech_buffer = bytearray()
     buffering_started_at = 0.0
+    barge_in_partial_inflight = False   # rolling live-transcript re-run, same pattern as dictation
+    barge_in_last_partial_at = 0.0
 
     # Rolling-buffer dictation state (manual mic button in PromptInput).
     dictation_active = False
@@ -438,6 +445,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
     async def handle_mic_frame(data: dict):
         nonlocal barge_in_pending, barge_in_confirmed, buffering, speech_buffer, buffering_started_at, active_turn_task
+        nonlocal barge_in_partial_inflight, barge_in_last_partial_at
         audio_bytes = base64.b64decode(data.get("audio", ""))
         if not audio_bytes:
             return
@@ -458,6 +466,8 @@ async def stream_session(websocket: WebSocket, session_id: str):
             buffering = True
             speech_buffer = bytearray()
             buffering_started_at = time.monotonic()
+            barge_in_partial_inflight = False
+            barge_in_last_partial_at = 0.0
 
         if buffering:
             speech_buffer.extend(audio_bytes)
@@ -473,6 +483,31 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 elif not turn_in_flight and elapsed_ms >= MIN_BARGE_IN_SPEECH_MS:
                     barge_in_confirmed = True
                     log.info(f"🎙️ [session {session_id}] speech detected — listening for the next turn")
+
+            # Live rolling-buffer partial transcript — same re-transcribe-the-growing-
+            # buffer approach as dictation, gated on barge_in_confirmed so we don't
+            # burn Whisper cycles transcribing brief echo blips that never pan out.
+            if barge_in_confirmed:
+                now = time.monotonic()
+                if not barge_in_partial_inflight and (now - barge_in_last_partial_at) >= DICTATION_PARTIAL_INTERVAL_SEC \
+                        and len(speech_buffer) >= VAD_SAMPLE_RATE * 4 * DICTATION_MIN_AUDIO_SEC:
+                    barge_in_partial_inflight = True
+                    barge_in_last_partial_at = now
+                    pcm_snapshot = bytes(speech_buffer)
+
+                    async def _run_barge_in_partial():
+                        nonlocal barge_in_partial_inflight
+                        try:
+                            text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot)
+                            if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
+                                await websocket.send_json({"type": "partial_transcript", "text": text})
+                        except Exception as e:
+                            if websocket.client_state == WebSocketState.CONNECTED:
+                                log.error(f"[session {session_id}] barge-in partial transcription error: {e}")
+                        finally:
+                            barge_in_partial_inflight = False
+
+                    asyncio.create_task(_run_barge_in_partial())
 
             timed_out = (time.monotonic() - buffering_started_at) > MAX_BARGE_IN_BUFFER_SEC
             if event == "end" or timed_out:

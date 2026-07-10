@@ -28,10 +28,13 @@ export default function PromptInput({
   // instead of leaving the user to notice only a small badge in the header.
   const handsFreeListening = listeningEnabled && !disabled && !listening && !transcribing;
 
-  // Mirror the live rolling-buffer transcript into the input while dictating.
+  // Mirror the live rolling-buffer transcript into the input — while manually
+  // dictating, or while hands-free listening picks up (confirmed) speech.
+  // Both ASR paths re-transcribe their growing buffer and stream partials
+  // back the same way; this just reflects whichever one is currently live.
   useEffect(() => {
-    if (listening) setValue(liveTranscript);
-  }, [liveTranscript, listening]);
+    if (listening || handsFreeListening) setValue(liveTranscript);
+  }, [liveTranscript, listening, handsFreeListening]);
 
   // The dictation auto-submit path (page.tsx sends the transcript straight to
   // sendPrompt on "dictation_result") bypasses submit() below, so it never
