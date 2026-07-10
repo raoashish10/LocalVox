@@ -27,6 +27,9 @@ librosa>=0.10.0
 silero-vad>=6.0.0
 onnxruntime>=1.18.0
 
+# Speaker verification — per-session voice lock for the hands-free mic
+resemblyzer>=0.1.4
+
 # Benchmark & dev
 accelerate>=1.0.0
 tqdm>=4.67.0

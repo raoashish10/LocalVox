@@ -1,9 +1,13 @@
 """
 Config-driven LangGraph reasoning node for a single voice agent.
 
-Each agent instance is constructed with an AgentConfig and maintains
-its own conversation state. Shared memory context is injected per-invoke
-so all agents build on the same accumulated facts.
+Each agent instance is constructed with an AgentConfig. Conversation state
+(the message history) is persisted via a LangGraph checkpointer rather than
+tracked here — see build_agent's checkpointer param and session.py, which
+shares one checkpointer and thread_id across every agent in a session, so
+agents see a common conversation history instead of each starting from a
+blank slate. Shared memory context (LLM-extracted facts, a separate/older
+mechanism — see memory.py) is still injected per-invoke on top of that.
 
 Tool calling: the model can call web_search / get_current_datetime /
 calculator mid-turn (see tools.py). This is the standard
@@ -15,19 +19,21 @@ model wrapper, to avoid pulling in an extra dependency this close to a
 demo.
 
 Cancellation: call_model streams the response instead of using a single
-blocking create() call, and checks state["cancel_event"] between stream
+blocking create() call, and checks a cancel_event (passed via
+config["configurable"], not graph state — see AgentState) between stream
 events. If it's set (barge-in fired mid-generation), the stream is closed
 immediately and the node returns a "canceled" result instead of text —
 this is what lets a barge-in actually tear down the in-flight Anthropic
 request instead of just ignoring its result once it eventually finishes.
 
 Sentence-chunked streaming: call_model also splits the streaming text into
-complete sentences as they arrive (see _split_sentences) and fires
-state["on_text_chunk"] for each one, instead of only exposing the full
-response once generation finishes. session.py uses this to start
-synthesizing + playing TTS audio for sentence 1 while the model is still
-generating sentence 2 — the whole point being that perceived latency is
-"time to first audio", not "time to full response".
+complete sentences as they arrive (see _split_sentences) and fires an
+on_text_chunk callback (also via config["configurable"]) for each one,
+instead of only exposing the full response once generation finishes.
+session.py uses this to start synthesizing + playing TTS audio for sentence
+1 while the model is still generating sentence 2 — the whole point being
+that perceived latency is "time to first audio", not "time to full
+response".
 """
 
 import logging
@@ -38,6 +44,7 @@ import time
 from typing import Annotated, TypedDict
 
 from langchain_core.messages import HumanMessage, AIMessage, BaseMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, END, START
 from langgraph.graph.message import add_messages
 
@@ -59,13 +66,11 @@ class AgentState(TypedDict):
     tool_calls: list[str]   # tool names invoked this turn, for logging/UI
     tool_hops: int           # call_model<->tools round trips *this turn* (bounds the loop)
     canceled: bool           # True if a barge-in interrupted generation
-    cancel_event: object     # threading.Event | None, checked for barge-in
-    on_tool_start: object    # Callable[[str], None] | None — fired the instant a tool
-                              # starts executing, so the frontend can show live status
-                              # instead of learning about tool use only after the turn ends
-    on_text_chunk: object    # Callable[[str], None] | None — fired once per complete
-                              # sentence as the model streams it, so TTS can start on
-                              # sentence 1 before sentence 2 has even been generated
+    # cancel_event / on_tool_start / on_text_chunk used to live here, but a
+    # checkpointer (see build_agent) serializes the full state after every
+    # step, and a threading.Event or a callable isn't serializable — they
+    # now travel via config["configurable"] instead (see call_model/
+    # call_tools below), which is per-invocation and never checkpointed.
 
 
 _SENTENCE_BOUNDARY = re.compile(r'(?<!\d)[.!?]\s+')
@@ -103,44 +108,94 @@ def _clean_content_block(block) -> dict:
     return block.model_dump()
 
 
-def _to_anthropic_messages(messages: list[BaseMessage]) -> list[dict]:
+def _text_of(content) -> str:
+    """AIMessage.content is either a plain string or a list of content
+    blocks (text/tool_use) — extract just the readable text, dropping
+    tool-call mechanics that don't make sense replayed as another agent's
+    context."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
+    return ""
+
+
+def _as_blocks(content) -> list[dict]:
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    return content
+
+
+def _merge_consecutive_roles(msgs: list[dict]) -> list[dict]:
+    """Anthropic requires strict user/assistant alternation. Remapping a
+    peer agent's turn to "user" role (see _to_anthropic_messages) can leave
+    two or more "user" entries in a row — e.g. the real user's prompt
+    followed by "[PeerAgent said]: ...". Collapse consecutive same-role
+    entries into one, normalizing content to blocks so plain text and
+    tool-result blocks merge cleanly."""
+    merged: list[dict] = []
+    for m in msgs:
+        if merged and merged[-1]["role"] == m["role"]:
+            merged[-1]["content"] = _as_blocks(merged[-1]["content"]) + _as_blocks(m["content"])
+        else:
+            merged.append({"role": m["role"], "content": m["content"]})
+    return merged
+
+
+def _to_anthropic_messages(messages: list[BaseMessage], current_agent_name: str) -> list[dict]:
+    """Convert the session's shared message history into this agent's view
+    of it. All agents in a session read/write the same checkpointed thread
+    (see session.py) so they can react to what their peers said — but
+    Anthropic's API only has user/assistant roles, and a peer agent's turn
+    is not *this* model's own prior output. AIMessages authored by a
+    different agent (tagged via .name, see call_model below) are remapped
+    to "user" role, prefixed with who said it, so the model sees them as
+    context rather than mistaking a peer's words for its own."""
     out = []
     for m in messages:
         if isinstance(m, HumanMessage):
             out.append({"role": "user", "content": m.content})
         elif isinstance(m, AIMessage):
-            out.append({"role": "assistant", "content": m.content})
-    return out
+            if m.name and m.name != current_agent_name:
+                out.append({"role": "user", "content": f"[{m.name} said]: {_text_of(m.content)}"})
+            else:
+                out.append({"role": "assistant", "content": m.content})
+    return _merge_consecutive_roles(out)
 
 
-def build_agent(config: AgentConfig):
-    """Build a compiled LangGraph for one agent with the given persona."""
+def build_agent(agent_config: AgentConfig, checkpointer=None):
+    """Build a compiled LangGraph for one agent with the given persona.
+    checkpointer, if given, persists graph state (the message history) per
+    thread_id — see session.py, which shares one checkpointer and one
+    thread_id across every agent in a session so they see a common
+    conversation history rather than each starting from a blank slate."""
 
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         raise ValueError("ANTHROPIC_API_KEY not set")
 
-    def call_model(state: AgentState) -> dict:
+    def call_model(state: AgentState, config: RunnableConfig) -> dict:
         from anthropic import Anthropic
         client = Anthropic(api_key=api_key)
 
-        cancel_event: threading.Event | None = state.get("cancel_event")
+        configurable = config.get("configurable", {})
+        cancel_event: threading.Event | None = configurable.get("cancel_event")
         if cancel_event is not None and cancel_event.is_set():
-            log.info(f"[{config.name}] skipping LLM call — already canceled")
+            log.info(f"[{agent_config.name}] skipping LLM call — already canceled")
             return {"canceled": True}
 
-        on_text_chunk = state.get("on_text_chunk")
+        on_text_chunk = configurable.get("on_text_chunk")
 
         def _emit_chunk(chunk: str):
             if chunk and on_text_chunk is not None:
                 try:
                     on_text_chunk(chunk)
                 except Exception as e:
-                    log.warning(f"[{config.name}] on_text_chunk hook failed: {e}")
+                    log.warning(f"[{agent_config.name}] on_text_chunk hook failed: {e}")
 
         memory_block = state.get("memory_context", "")
         system = (
-            config.persona
+            agent_config.persona
             + memory_block
             + "\n\nIMPORTANT: You are speaking aloud. Never use markdown, bullet points, "
             "asterisks, headers, or lists. Speak in natural, flowing sentences only. "
@@ -152,7 +207,7 @@ def build_agent(config: AgentConfig):
             "alongside web_search so the search is grounded in today's actual date."
         )
 
-        anthropic_msgs = _to_anthropic_messages(state["messages"])
+        anthropic_msgs = _to_anthropic_messages(state["messages"], agent_config.name)
 
         t0 = time.perf_counter()
         canceled = False
@@ -181,7 +236,7 @@ def build_agent(config: AgentConfig):
                     final_message = stream.get_final_message()
                     _emit_chunk(text_buffer.strip())   # flush trailing partial sentence
         except Exception as e:
-            log.error(f"[{config.name}] LLM call failed: {e}")
+            log.error(f"[{agent_config.name}] LLM call failed: {e}")
             return {
                 "messages": [AIMessage(content="Sorry, I'm having trouble right now.")],
                 "response_text": "Sorry, I'm having trouble right now.",
@@ -191,30 +246,31 @@ def build_agent(config: AgentConfig):
         latency_ms = (time.perf_counter() - t0) * 1000
 
         if canceled:
-            log.info(f"[{config.name}] LLM generation canceled mid-stream after {latency_ms:.0f}ms (barge-in)")
+            log.info(f"[{agent_config.name}] LLM generation canceled mid-stream after {latency_ms:.0f}ms (barge-in)")
             return {"canceled": True, "latency_ms": state.get("latency_ms", 0.0) + latency_ms}
 
         blocks = [_clean_content_block(b) for b in final_message.content]
         text = " ".join(b["text"] for b in blocks if b.get("type") == "text").strip()
 
         result = {
-            "messages": [AIMessage(content=blocks)],
+            "messages": [AIMessage(content=blocks, name=agent_config.name)],
             "response_text": text,
             "latency_ms": state.get("latency_ms", 0.0) + latency_ms,
         }
 
         if final_message.stop_reason == "tool_use":
             tool_names = [b["name"] for b in blocks if b.get("type") == "tool_use"]
-            log.info(f"[{config.name}] LLM {latency_ms:.0f}ms -> tool_use: {tool_names}")
+            log.info(f"[{agent_config.name}] LLM {latency_ms:.0f}ms -> tool_use: {tool_names}")
             result["tool_hops"] = state.get("tool_hops", 0) + 1
         else:
-            log.info(f"[{config.name}] LLM {latency_ms:.0f}ms: '{text[:60]}…'")
+            log.info(f"[{agent_config.name}] LLM {latency_ms:.0f}ms: '{text[:60]}…'")
 
         return result
 
-    def call_tools(state: AgentState) -> dict:
-        cancel_event: threading.Event | None = state.get("cancel_event")
-        on_tool_start = state.get("on_tool_start")
+    def call_tools(state: AgentState, config: RunnableConfig) -> dict:
+        configurable = config.get("configurable", {})
+        cancel_event: threading.Event | None = configurable.get("cancel_event")
+        on_tool_start = configurable.get("on_tool_start")
         last = state["messages"][-1]
         blocks = last.content if isinstance(last.content, list) else []
         tool_use_blocks = [b for b in blocks if b.get("type") == "tool_use"]
@@ -223,12 +279,12 @@ def build_agent(config: AgentConfig):
             name = block["name"]
             args = block.get("input", {})
             fn = TOOLS_BY_NAME.get(name)
-            log.info(f"[{config.name}] tool_call {name}({args})")
+            log.info(f"[{agent_config.name}] tool_call {name}({args})")
             if on_tool_start is not None:
                 try:
                     on_tool_start(name)
                 except Exception as e:
-                    log.warning(f"[{config.name}] on_tool_start hook failed: {e}")
+                    log.warning(f"[{agent_config.name}] on_tool_start hook failed: {e}")
             if cancel_event is not None and cancel_event.is_set():
                 # Barge-in fired while tools were queued — still return a
                 # well-formed tool_result so Anthropic's message shape stays
@@ -238,9 +294,9 @@ def build_agent(config: AgentConfig):
             try:
                 out = fn.invoke(args) if fn else f'{{"error": "unknown_tool: {name}"}}'
             except Exception as e:
-                log.warning(f"[{config.name}] tool {name} failed: {e}")
+                log.warning(f"[{agent_config.name}] tool {name} failed: {e}")
                 out = f'{{"error": "tool_failed", "detail": {str(e)!r}}}'
-            log.info(f"[{config.name}] tool_result {name} -> {out}")
+            log.info(f"[{agent_config.name}] tool_result {name} -> {out}")
             return {"type": "tool_result", "tool_use_id": block["id"], "content": out}
 
         t0 = time.perf_counter()
@@ -251,7 +307,7 @@ def build_agent(config: AgentConfig):
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(tool_use_blocks)) as ex:
                 results = list(ex.map(run_one, tool_use_blocks))
         tool_ms = (time.perf_counter() - t0) * 1000
-        log.info(f"[{config.name}] tools ({len(tool_use_blocks)}) took {tool_ms:.0f}ms")
+        log.info(f"[{agent_config.name}] tools ({len(tool_use_blocks)}) took {tool_ms:.0f}ms")
 
         return {
             "messages": [HumanMessage(content=results)],
@@ -267,7 +323,7 @@ def build_agent(config: AgentConfig):
             if any(b.get("type") == "tool_use" for b in last.content):
                 if state.get("tool_hops", 0) <= MAX_TOOL_HOPS:
                     return "tools"
-                log.warning(f"[{config.name}] hit MAX_TOOL_HOPS={MAX_TOOL_HOPS}, forcing a final answer")
+                log.warning(f"[{agent_config.name}] hit MAX_TOOL_HOPS={MAX_TOOL_HOPS}, forcing a final answer")
         return "end"
 
     builder = StateGraph(AgentState)
@@ -276,4 +332,4 @@ def build_agent(config: AgentConfig):
     builder.add_edge(START, "call_model")
     builder.add_conditional_edges("call_model", route_after_model, {"tools": "tools", "end": END})
     builder.add_edge("tools", "call_model")
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)

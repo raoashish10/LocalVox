@@ -98,11 +98,32 @@ export default function Home() {
   const msgCounterRef = useRef(0);
   const pendingReasonRefs = useRef<Record<string, string>>({});
   // Tracks the message id currently being built for (session, agent) this
-  // turn — "text_chunk" creates it on the first sentence and appends on
-  // subsequent ones; "turn_text" updates the same message in place with
-  // final metadata. Cleared on "turn_start" so the next turn starts fresh.
+  // turn — revealChunkText (see below) creates it on the first sentence and
+  // appends on subsequent ones. Cleared on "turn_start" so the next turn
+  // starts fresh.
   const activeMsgIdRefs = useRef<Record<string, Record<string, string>>>({});
   const agentMapRefs = useRef<Record<string, Record<string, Agent>>>({});
+  // "turn_text" (latency/tool badges) can arrive before that turn's bubble
+  // exists yet — its text is revealed in sync with audio playback, which may
+  // still be a beat behind. Stashed here and applied the moment the bubble
+  // is created.
+  const pendingTurnMetaRefs = useRef<Record<string, Record<string, { latency_ms: number; tool_calls: string[] }>>>({});
+  // setTimeout ids scheduled to reveal sentence text in sync with its audio's
+  // playback start — cleared whenever playback is torn down (barge-in,
+  // interrupt, relaunch) so text doesn't pop in after the audio it belongs
+  // to has already been silenced.
+  const pendingRevealTimeoutsRefs = useRef<Record<string, ReturnType<typeof setTimeout>[]>>({});
+  // The turn_id this session should currently be playing audio for. Set on
+  // every "turn_start"; forced to a value no real turn_id can match the
+  // instant we locally decide to cancel playback (interrupt button, or
+  // "barge_in"). "audio_chunk" only enqueues if its turn_id matches this —
+  // a canceled turn's TTS task can still have chunks in flight after the
+  // *next* turn's turn_start already arrived (interrupt only waits ~2s for
+  // the old task to wind down before starting the next one), so comparing
+  // by identity is the only safe way to drop stale audio; relying on
+  // arrival order (e.g. a plain "ignore until next turn_start" boolean)
+  // breaks exactly in that race.
+  const currentTurnIdRef = useRef<Record<string, string>>({});
 
   // Barge-in mic monitor — a separate always-on mic tap (independent of the
   // manual push-to-talk recorder in PromptInput) that streams raw 16kHz PCM
@@ -131,24 +152,76 @@ export default function Home() {
     const ctx = audioCtxRefs.current[id];
     if (ctx) { ctx.close().catch(() => {}); audioCtxRefs.current[id] = null; }
     nextPlayTimeRefs.current[id] = 0;
+    (pendingRevealTimeoutsRefs.current[id] ?? []).forEach(clearTimeout);
+    pendingRevealTimeoutsRefs.current[id] = [];
   }, []);
 
-  const enqueueAudio = useCallback((id: string, pcmBytes: Uint8Array) => {
+  // onScheduledStart, if given, fires right as this buffer's audio actually
+  // starts playing (per the Web Audio scheduling below) rather than when
+  // this function is called — chunks are often scheduled ahead of when they
+  // audibly play, since synthesis can outrun playback.
+  const enqueueAudio = useCallback((id: string, pcmBytes: Uint8Array, onScheduledStart?: () => void) => {
     const ctx = getAudioCtx(id);
     const floats = new Float32Array(pcmBytes.buffer as ArrayBuffer, pcmBytes.byteOffset, pcmBytes.byteLength / 4);
     const buf = ctx.createBuffer(1, floats.length, 24000);
     buf.copyToChannel(floats, 0);
     const now = ctx.currentTime;
     if ((nextPlayTimeRefs.current[id] ?? 0) < now) nextPlayTimeRefs.current[id] = now;
+    const startAt = nextPlayTimeRefs.current[id];
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(ctx.destination);
-    src.start(nextPlayTimeRefs.current[id]);
+    src.start(startAt);
     nextPlayTimeRefs.current[id] += buf.duration;
+    if (onScheduledStart) {
+      const delayMs = Math.max(0, (startAt - now) * 1000);
+      const timeoutId = setTimeout(() => {
+        pendingRevealTimeoutsRefs.current[id] = (pendingRevealTimeoutsRefs.current[id] ?? []).filter((t) => t !== timeoutId);
+        onScheduledStart();
+      }, delayMs);
+      (pendingRevealTimeoutsRefs.current[id] ??= []).push(timeoutId);
+    }
   }, [getAudioCtx]);
+
+  // Reveals one sentence's text — called exactly when that sentence's audio
+  // starts playing (see enqueueAudio's onScheduledStart), not when it was
+  // generated or when its WS message arrived. Creates the bubble on the
+  // first sentence of a turn, appends on subsequent ones.
+  const revealChunkText = useCallback((sid: string, agentId: string, agentName: string, text: string) => {
+    const perSession = activeMsgIdRefs.current[sid] ?? (activeMsgIdRefs.current[sid] = {});
+    const existingId = perSession[agentId];
+
+    if (!existingId) {
+      const agent = agentMapRefs.current[sid]?.[agentId];
+      const msgId = `msg-${++msgCounterRef.current}`;
+      perSession[agentId] = msgId;
+      const reason = pendingReasonRefs.current[sid] ?? "";
+      pendingReasonRefs.current[sid] = "";
+      const meta = pendingTurnMetaRefs.current[sid]?.[agentId];
+      if (meta) delete pendingTurnMetaRefs.current[sid][agentId];
+      setSessions((prev) => prev.map((s) =>
+        s.id === sid
+          ? { ...s, activeTools: [], awaitingReply: false, messages: [...s.messages, {
+              id: msgId, agent_id: agentId, agent_name: agentName,
+              color: agent?.color ?? "#6366f1", text, latency_ms: meta?.latency_ms ?? 0,
+              routing_reason: reason, tool_calls: meta?.tool_calls ?? [],
+            }] }
+          : s
+      ));
+    } else {
+      setSessions((prev) => prev.map((s) =>
+        s.id === sid
+          ? { ...s, messages: s.messages.map((m) =>
+              m.id === existingId ? { ...m, text: `${m.text} ${text}` } : m
+            ) }
+          : s
+      ));
+    }
+  }, []);
 
   const sendInterrupt = useCallback((id: string) => {
     stopAudio(id);
+    currentTurnIdRef.current[id] = "__none__";   // no real turn_id will ever match this
     const ws = wsRefs.current[id];
     if (ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "interrupt" }));
@@ -239,6 +312,8 @@ export default function Home() {
     stopMicMonitor(session.id);
     pendingReasonRefs.current[session.id] = "";
     activeMsgIdRefs.current[session.id] = {};
+    pendingTurnMetaRefs.current[session.id] = {};
+    currentTurnIdRef.current[session.id] = "__none__";
     listeningEnabledRef.current[session.id] = true;
 
     try {
@@ -274,6 +349,7 @@ export default function Home() {
         if (msg.type === "barge_in") {
           console.log(`[barge-in] detected — stopping playback for session ${sid}`);
           stopAudio(sid);
+          currentTurnIdRef.current[sid] = "__none__";
           sendingRef.current[sid] = false;
           updateSession(sid, { activeAgentId: null, state: "thinking", awaitingReply: false });
         }
@@ -307,6 +383,8 @@ export default function Home() {
 
         if (msg.type === "turn_start") {
           if (activeMsgIdRefs.current[sid]) delete activeMsgIdRefs.current[sid][msg.agent_id];
+          if (pendingTurnMetaRefs.current[sid]) delete pendingTurnMetaRefs.current[sid][msg.agent_id];
+          currentTurnIdRef.current[sid] = msg.turn_id;   // only this turn's audio_chunk will be accepted now
           updateSession(sid, { activeAgentId: msg.agent_id, state: "speaking" });
         }
 
@@ -316,57 +394,42 @@ export default function Home() {
           ));
         }
 
-        if (msg.type === "text_chunk") {
-          const perSession = activeMsgIdRefs.current[sid] ?? (activeMsgIdRefs.current[sid] = {});
-          const existingId = perSession[msg.agent_id];
-
-          if (!existingId) {
-            // First sentence of this agent's turn — create the bubble now,
-            // well before any audio exists, instead of waiting for audio_chunk.
-            const agent = agentMapRefs.current[sid]?.[msg.agent_id];
-            const msgId = `msg-${++msgCounterRef.current}`;
-            perSession[msg.agent_id] = msgId;
-            const reason = pendingReasonRefs.current[sid] ?? "";
-            pendingReasonRefs.current[sid] = "";
-            setSessions((prev) => prev.map((s) =>
-              s.id === sid
-                ? { ...s, activeTools: [], awaitingReply: false, messages: [...s.messages, {
-                    id: msgId, agent_id: msg.agent_id, agent_name: msg.agent_name,
-                    color: agent?.color ?? "#6366f1", text: msg.text, latency_ms: 0,
-                    routing_reason: reason, tool_calls: [],
-                  }] }
-                : s
-            ));
-          } else {
-            setSessions((prev) => prev.map((s) =>
-              s.id === sid
-                ? { ...s, messages: s.messages.map((m) =>
-                    m.id === existingId ? { ...m, text: `${m.text} ${msg.text}` } : m
-                  ) }
-                : s
-            ));
-          }
-        }
-
         if (msg.type === "turn_text") {
-          // Final metadata (latency, tool badges) for the bubble "text_chunk"
-          // already created — also re-syncs .text in case of any drift, but
-          // doesn't create a new message or wait for audio.
+          // Latency/tool badges for the turn — text display itself is driven
+          // by "audio_chunk" (revealed in sync with playback), so this never
+          // touches .text. If the bubble doesn't exist yet (audio for the
+          // first sentence hasn't started), stash the metadata for
+          // revealChunkText to pick up once it does.
           const existingId = activeMsgIdRefs.current[sid]?.[msg.agent_id];
           if (existingId) {
             setSessions((prev) => prev.map((s) =>
               s.id === sid
                 ? { ...s, messages: s.messages.map((m) =>
                     m.id === existingId
-                      ? { ...m, text: msg.text, latency_ms: msg.latency_ms, tool_calls: msg.tool_calls ?? [] }
+                      ? { ...m, latency_ms: msg.latency_ms, tool_calls: msg.tool_calls ?? [] }
                       : m
                   ) }
                 : s
             ));
+          } else {
+            const bucket = pendingTurnMetaRefs.current[sid] ?? (pendingTurnMetaRefs.current[sid] = {});
+            bucket[msg.agent_id] = { latency_ms: msg.latency_ms, tool_calls: msg.tool_calls ?? [] };
           }
         }
 
         if (msg.type === "audio_chunk") {
+          if (msg.turn_id !== currentTurnIdRef.current[sid]) {
+            // Belongs to a turn that isn't the one we're currently supposed
+            // to be playing — either we already canceled it locally
+            // (interrupt/barge-in), or it's a stale chunk from a turn the
+            // *next* one has already superseded. The server can have chunks
+            // like this in flight regardless of arrival order (interrupt only
+            // waits ~2s for the old TTS task to wind down before starting the
+            // next turn), so identity, not order, is what's checked here.
+            // Drop silently rather than let enqueueAudio lazily recreate the
+            // AudioContext and play a turn that's supposed to be dead.
+            return;
+          }
           if (msg.ttfa_ms > 0) {
             setSessions((prev) => prev.map((s) =>
               s.id === sid
@@ -379,7 +442,12 @@ export default function Home() {
           const raw = atob(msg.audio);
           const bytes = new Uint8Array(raw.length);
           for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-          enqueueAudio(sid, bytes);
+          // "text" is only set on the first audio piece of a new sentence —
+          // reveal it right as that piece's scheduled playback begins.
+          const chunkText = msg.text as string;
+          enqueueAudio(sid, bytes, chunkText
+            ? () => revealChunkText(sid, msg.agent_id, msg.agent_name, chunkText)
+            : undefined);
         }
 
         if (msg.type === "audio_end") {
