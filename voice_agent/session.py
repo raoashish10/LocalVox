@@ -75,7 +75,13 @@ class MultiAgentSession:
         self._stop_event.clear()
 
         loop = asyncio.get_event_loop()
-        matches = await loop.run_in_executor(None, route, prompt, self.agents)
+        if len(self.agents) == 1:
+            # Routing is only ever "which agent" — with exactly one, that
+            # question has one answer. Skipping the LLM round-trip here saves
+            # ~1-1.5s of pure dead air on every single-agent turn.
+            matches = [{"agent_id": self.agents[0].agent_id, "reason": ""}]
+        else:
+            matches = await loop.run_in_executor(None, route, prompt, self.agents)
 
         if not matches:
             await on_event(TurnEvent(kind="no_match", text="No agent matched this prompt."))
