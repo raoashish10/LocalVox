@@ -110,6 +110,12 @@ MIN_BARGE_IN_SPEECH_MS = 350    # confirmed-speech duration required before an i
                                  # actually interrupted — filters out brief blips (e.g. the mic
                                  # picking up the agent's own TTS onset) that VAD's own onset
                                  # detection alone doesn't rule out
+MIN_BARGE_IN_SPEECH_MS_DURING_PLAYBACK = 600   # higher bar while TTS audio is actively playing —
+                                 # this is the acoustic-echo window (the mic hearing the agent's
+                                 # own voice off speakers, no headphones), where false speech-onset
+                                 # is far more likely than while just "thinking" pre-audio. Not a
+                                 # fix for echo itself (that needs real AEC), just a mitigation
+                                 # that requires a longer sustained utterance to fire during it.
 DICTATION_PARTIAL_INTERVAL_SEC = 0.8   # min gap between rolling-buffer re-transcriptions
 DICTATION_MIN_AUDIO_SEC = 0.3           # don't bother transcribing tiny buffers
 MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open this long — an
@@ -475,7 +481,8 @@ async def stream_session(websocket: WebSocket, session_id: str):
             if not barge_in_confirmed:
                 elapsed_ms = (time.monotonic() - buffering_started_at) * 1000
                 turn_in_flight = active_turn_task is not None and not active_turn_task.done()
-                if turn_in_flight and elapsed_ms >= MIN_BARGE_IN_SPEECH_MS:
+                required_ms = MIN_BARGE_IN_SPEECH_MS_DURING_PLAYBACK if session.tts_active else MIN_BARGE_IN_SPEECH_MS
+                if turn_in_flight and elapsed_ms >= required_ms:
                     barge_in_confirmed = True
                     session.interrupt()   # sets the stop_event: in-flight LLM stream + TTS loop unwind on their own
                     log.info(f"🔴 [session {session_id}] BARGE-IN detected — stopping playback, canceling in-flight generation")
