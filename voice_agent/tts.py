@@ -1,10 +1,9 @@
 """
 Multi-model TTS with streaming + interruption support.
 
-Three model tiers:
+Two model tiers:
   kokoro    — 82MB  PyTorch/MPS, 24kHz, fastest on Apple Silicon
   piper     — 55MB  ONNX/CPU,    22kHz, lowest latency overall
-  styletts2 — 300MB PyTorch,     24kHz, highest expressiveness
 
 All models:
   - Lazy-loaded on first use (singleton), load time tracked
@@ -66,15 +65,6 @@ MODEL_META: dict[str, ModelMeta] = {
             {"id": "en_US-ryan-high",     "label": "Ryan (US)"},
             {"id": "en_US-lessac-medium", "label": "Lessac (US)"},
             {"id": "en_GB-alan-medium",   "label": "Alan (GB)"},
-        ],
-    ),
-    "styletts2": ModelMeta(
-        model_id="styletts2",
-        label="StyleTTS2",
-        size_mb=300,
-        description="Style-transfer architecture, most expressive prosody",
-        voices=[
-            {"id": "default", "label": "Default"},
         ],
     ),
 }
@@ -231,64 +221,11 @@ class PiperModel(TTSModel):
             yield chunk.audio_float_array.astype(np.float32)
 
 
-# ── StyleTTS2 ─────────────────────────────────────────────────────────────────
-
-_styletts2_model = None
-_styletts2_lock = threading.Lock()
-
-
-def _get_styletts2():
-    global _styletts2_model
-    if _styletts2_model is None:
-        with _styletts2_lock:
-            if _styletts2_model is None:
-                # PyTorch 2.6 changed weights_only default to True which breaks
-                # older StyleTTS2 checkpoints — patch torch.load before importing
-                import torch
-                _orig_load = torch.load
-                def _patched_load(*args, **kwargs):
-                    kwargs.setdefault("weights_only", False)
-                    return _orig_load(*args, **kwargs)
-                torch.load = _patched_load
-                try:
-                    from styletts2.tts import StyleTTS2
-                    stats = _load_stats["styletts2"]
-                    log.info("Loading StyleTTS2…")
-                    t0 = time.perf_counter()
-                    _styletts2_model = StyleTTS2()
-                    stats.load_ms = (time.perf_counter() - t0) * 1000
-                    stats.loaded = True
-                    log.info(f"StyleTTS2 loaded in {stats.load_ms:.0f}ms")
-                finally:
-                    torch.load = _orig_load  # restore immediately after load
-    return _styletts2_model
-
-
-class StyleTTS2Model(TTSModel):
-    NATIVE_RATE = 24_000
-
-    def _stream_native(self, text, voice, stop_event):
-        model = _get_styletts2()
-        audio = model.inference(
-            text,
-            output_sample_rate=self.NATIVE_RATE,
-            diffusion_steps=5,
-            embedding_scale=1,
-        )
-        audio = np.array(audio, dtype=np.float32)
-        chunk_size = self.NATIVE_RATE // 10
-        for i in range(0, len(audio), chunk_size):
-            if stop_event and stop_event.is_set():
-                return
-            yield audio[i:i + chunk_size]
-
-
 # ── registry ──────────────────────────────────────────────────────────────────
 
 _model_instances: dict[str, TTSModel] = {
     "kokoro":    KokoroModel(),
     "piper":     PiperModel(),
-    "styletts2": StyleTTS2Model(),
 }
 
 

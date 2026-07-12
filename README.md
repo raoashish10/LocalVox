@@ -144,7 +144,7 @@ python voice_agent/pipeline.py --interactive --turns 5 --play
 
 The multi-agent WebSocket server (`server.py` + `session.py`, driven by the
 `dashboard/` Next.js UI) is a separate, more complete flow than the
-`pipeline.py` CLI above — real local TTS models (Kokoro/Piper/StyleTTS2)
+`pipeline.py` CLI above — real local TTS models (Kokoro/Piper)
 instead of Cartesia, LangGraph tool calling, and now VAD-driven barge-in.
 
 **Tool calling.** `agent.py` builds a small LangGraph per agent:
@@ -201,8 +201,8 @@ wasn't optional cleanup; barge-in cannot work at all without it.
   the client closes its `AudioContext` immediately on the `barge_in`
   message rather than waiting for the server-side chunk stream to notice
   anything, so audible playback still stops in well under 100ms regardless
-  of TTS chunk size. StyleTTS2's ~100ms chunking and Piper's native
-  streaming don't have this limitation.
+  of TTS chunk size. Piper's native streaming doesn't have this
+  limitation.
 - **`ScriptProcessorNode`, not `AudioWorklet`.** Deprecated but doesn't
   need a separate worklet module file to load — simpler to get working
   reliably in two days. Still supported in all current major browsers.

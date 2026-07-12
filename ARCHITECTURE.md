@@ -9,7 +9,7 @@ inference-path latency and correctness under real conversational conditions
 a mic bolted on.
 
 Stack: FastAPI + WebSocket · LangGraph + Claude Haiku · faster-whisper ·
-Kokoro / Piper / StyleTTS2 · Silero VAD · Resemblyzer · Next.js.
+Kokoro / Piper · Silero VAD · Resemblyzer · Next.js.
 
 ---
 
@@ -30,8 +30,8 @@ Kokoro / Piper / StyleTTS2 · Silero VAD · Resemblyzer · Next.js.
                                                │  LangGraph agent (agent.py)       │
                                                │   Claude Haiku, streamed           │
                                                │        │                          │
-                                               │  TTS (tts.py): Kokoro/Piper/       │
-                                               │   StyleTTS2, streamed              │
+                                               │  TTS (tts.py): Kokoro/Piper,       │
+                                               │   streamed                         │
                                                └───────────────────────────────────┘
 ```
 
@@ -197,7 +197,6 @@ on server startup so the first real request isn't paying cold-load cost:
 |---|---|---|
 | Kokoro 82M | 82MB | PyTorch, MPS-accelerated on Apple Silicon |
 | Piper ONNX | 55MB | CPU-optimized, lowest time-to-first-audio |
-| StyleTTS2 | 300MB | Highest quality (currently a known install gap — see below) |
 
 Every model streams raw float32 PCM at a normalized 24kHz, so the frontend's
 playback path doesn't care which backend produced it. `ttfa_ms` (time from
@@ -241,10 +240,6 @@ hidden behind a spinner.
   reduces false positives from speaker bleed but isn't real AEC. A shared
   reference signal or the full WebRTC audio processing module would be
   needed to fix this properly rather than mitigate it.
-- **StyleTTS2 isn't installed.** Its pinned dependencies conflict with the
-  rest of the stack in a shared venv (`pip install styletts2` downgrades
-  `langchain-core`/`transformers`/`huggingface-hub` and breaks LangGraph
-  imports). Documented as a gap rather than worked around.
 - **Speaker verification is heuristic, not cryptographic.** Resemblyzer
   gives a similarity score, not a guarantee — it's tuned to fail open on
   ambiguous cases (see §5), which means a stranger's short interjection can
