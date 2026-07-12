@@ -63,7 +63,7 @@ class MultiAgentSession:
         # backend (e.g. SqliteSaver) is a drop-in swap here later.
         self._checkpointer = MemorySaver()
         self._thread_id = str(uuid.uuid4())
-        self._graphs = {a.agent_id: build_agent(a, checkpointer=self._checkpointer) for a in agents}
+        self._graphs = {a.agent_id: build_agent(a, checkpointer=self._checkpointer, team=agents) for a in agents}
         self._memory = SharedMemory()
         # Lightweight running transcript of (speaker, text) turns — "User" for the
         # user, the agent name for a response. Consumed by rewrite_query to resolve

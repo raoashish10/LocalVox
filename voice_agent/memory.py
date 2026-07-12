@@ -39,9 +39,11 @@ class SharedMemory:
             return ""
         lines = "\n".join(f"- {f}" for f in self.facts)
         return (
-            f"\n\n[Shared session context — what has been established so far]\n"
+            f"\n\n[Background — facts already established in earlier turns of this conversation]\n"
             f"{lines}\n"
-            f"[End context — do not repeat these facts, build on them]"
+            f"[End background — this is context you already know. Do not repeat these facts, "
+            f"thank the user for sharing them, or treat them as something the user just said "
+            f"to you — build on them]"
         )
 
     def add_facts(self, new_facts: list[str]):

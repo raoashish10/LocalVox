@@ -127,12 +127,13 @@ def _as_blocks(content) -> list[dict]:
 
 
 def _merge_consecutive_roles(msgs: list[dict]) -> list[dict]:
-    """Anthropic requires strict user/assistant alternation. Remapping a
-    peer agent's turn to "user" role (see _to_anthropic_messages) can leave
-    two or more "user" entries in a row — e.g. the real user's prompt
-    followed by "[PeerAgent said]: ...". Collapse consecutive same-role
-    entries into one, normalizing content to blocks so plain text and
-    tool-result blocks merge cleanly."""
+    """Anthropic requires strict user/assistant alternation. The shared
+    history can still produce same-role runs — e.g. two peer answers to the
+    same user turn (both mapped to "assistant", see _to_anthropic_messages),
+    or two "user" turns in a row when the reply between them was canceled by
+    a barge-in and never recorded. Collapse consecutive same-role entries
+    into one, normalizing content to blocks so plain text and tool-result
+    blocks merge cleanly."""
     merged: list[dict] = []
     for m in msgs:
         if merged and merged[-1]["role"] == m["role"]:
@@ -145,34 +146,90 @@ def _merge_consecutive_roles(msgs: list[dict]) -> list[dict]:
 def _to_anthropic_messages(messages: list[BaseMessage], current_agent_name: str) -> list[dict]:
     """Convert the session's shared message history into this agent's view
     of it. All agents in a session read/write the same checkpointed thread
-    (see session.py) so they can react to what their peers said — but
-    Anthropic's API only has user/assistant roles, and a peer agent's turn
-    is not *this* model's own prior output. AIMessages authored by a
-    different agent (tagged via .name, see call_model below) are remapped
-    to "user" role, prefixed with who said it, so the model sees them as
-    context rather than mistaking a peer's words for its own."""
+    (see session.py) so the conversation continues naturally no matter which
+    agent a turn lands on — but Anthropic's API only has user/assistant
+    roles, and a peer agent's turn is not *this* model's own prior output.
+
+    AIMessages authored by a different agent (tagged via .name, see
+    call_model below) stay on the "assistant" side of the conversation,
+    reduced to plain text and prefixed with which teammate said them. They
+    used to be remapped to "user" role instead, but merging then fused the
+    user's real words and the peer's answer into one giant user message with
+    no assistant turns at all, and models read the whole thing — teammate
+    answers included — as context the user had personally just supplied
+    ("thanks for sharing that!"). Keeping peer answers as attributed
+    assistant turns preserves the actual question/answer shape of the
+    conversation; the system prompt (see _team_context_block) explains the
+    "[Answered by your teammate <name>]" convention so the model neither
+    mistakes a peer's words for the user's nor for its own.
+
+    A peer's tool mechanics are dropped: its tool_use blocks (via _text_of)
+    and the tool_result user-messages that follow them — the outcome is
+    already reflected in the peer's final text, and replaying orphaned
+    tool_result blocks without their matching tool_use would be rejected by
+    the API anyway."""
     out = []
+    last_ai_was_peer = False
     for m in messages:
         if isinstance(m, HumanMessage):
+            blocks = m.content if isinstance(m.content, list) else []
+            has_tool_results = any(
+                isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks
+            )
+            if has_tool_results and last_ai_was_peer:
+                continue   # results of a peer's tool loop — its tool_use blocks were dropped too
             out.append({"role": "user", "content": m.content})
         elif isinstance(m, AIMessage):
             if m.name and m.name != current_agent_name:
-                out.append({"role": "user", "content": f"[{m.name} said]: {_text_of(m.content)}"})
+                last_ai_was_peer = True
+                text = _text_of(m.content)
+                if text:   # a pure tool_use hop has no text — skip it
+                    out.append({"role": "assistant",
+                                "content": f"[Answered by your teammate {m.name}]: {text}"})
             else:
+                last_ai_was_peer = False
                 out.append({"role": "assistant", "content": m.content})
     return _merge_consecutive_roles(out)
 
 
-def build_agent(agent_config: AgentConfig, checkpointer=None):
+def _team_context_block(agent_config: AgentConfig, team: list[AgentConfig] | None) -> str:
+    """One system-prompt paragraph of teammate awareness for multi-agent
+    sessions. Without it, an agent that gets routed a turn mid-conversation
+    treats the session as first contact — re-introducing itself, lecturing
+    the user about what its role is or isn't, and thanking the user for
+    "context" that actually came from a teammate's earlier answer. Empty
+    for single-agent sessions, where none of that applies."""
+    teammates = [a.name for a in (team or []) if a.agent_id != agent_config.agent_id]
+    if not teammates:
+        return ""
+    return (
+        "\n\nYou are one of several assistants sharing this single conversation with the user — "
+        f"your teammate{'s' if len(teammates) > 1 else ''}: {', '.join(teammates)}. Each user turn "
+        "is routed to whichever of you fits best, so earlier turns may have been answered by a "
+        "teammate; those replies appear in the conversation marked \"[Answered by your teammate "
+        "<name>]\" and were spoken by that teammate — not by you, and not by the user. To the user "
+        "this is one continuous conversation: never re-introduce yourself, never explain what your "
+        "role is or isn't, and don't thank the user for context or repeat back what a teammate "
+        "already covered — just answer the current question directly, building on what's already "
+        "been said. Never start your own reply with a bracket tag."
+    )
+
+
+def build_agent(agent_config: AgentConfig, checkpointer=None, team: list[AgentConfig] | None = None):
     """Build a compiled LangGraph for one agent with the given persona.
     checkpointer, if given, persists graph state (the message history) per
     thread_id — see session.py, which shares one checkpointer and one
     thread_id across every agent in a session so they see a common
-    conversation history rather than each starting from a blank slate."""
+    conversation history rather than each starting from a blank slate.
+    team, if given, is the session's full agent roster — used to tell this
+    agent (via the system prompt, see _team_context_block) that it shares
+    the conversation with named teammates."""
 
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         raise ValueError("ANTHROPIC_API_KEY not set")
+
+    team_block = _team_context_block(agent_config, team)
 
     def call_model(state: AgentState, config: RunnableConfig) -> dict:
         from anthropic import Anthropic
@@ -196,6 +253,7 @@ def build_agent(agent_config: AgentConfig, checkpointer=None):
         memory_block = state.get("memory_context", "")
         system = (
             agent_config.persona
+            + team_block
             + memory_block
             + "\n\nIMPORTANT: You are speaking aloud. Never use markdown, bullet points, "
             "asterisks, headers, or lists. Speak in natural, flowing sentences only. "
