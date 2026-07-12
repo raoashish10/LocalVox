@@ -346,10 +346,22 @@ export default function Home() {
         const msg = JSON.parse(evt.data);
         const sid = session.id;
 
+        // Onset-first stop: speech onset was detected mid-playback but the barge-in
+        // isn't confirmed yet. Suspend the context to silence the agent *instantly*
+        // (well before the confirmation window elapses); it either gets closed
+        // ("barge_in") or resumed ("audio_resume") shortly after.
+        if (msg.type === "audio_pause") {
+          audioCtxRefs.current[sid]?.suspend().catch(() => {});
+        }
+
+        if (msg.type === "audio_resume") {
+          audioCtxRefs.current[sid]?.resume().catch(() => {});
+        }
+
         if (msg.type === "barge_in") {
           console.log(`[barge-in] detected — stopping playback for session ${sid}`);
-          stopAudio(sid);
-          currentTurnIdRef.current[sid] = "__none__";
+          stopAudio(sid);   // full teardown: closes the (already-suspended) context
+          currentTurnIdRef.current[sid] = "__none__";   // stale-chunk gate (turn_id) drops any in-flight audio
           sendingRef.current[sid] = false;
           updateSession(sid, { activeAgentId: null, state: "thinking", awaitingReply: false });
         }

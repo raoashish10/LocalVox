@@ -78,9 +78,15 @@ Server → client (WS JSON):
                                          first audio chunk of the whole turn.
   {"type": "audio_end",   "agent_id"} — all sentences for this turn have finished playing.
   {"type": "interrupted"}
-  {"type": "barge_in"}                — user started speaking during TTS playback;
-                                         stop audio playback immediately, don't wait
-                                         for "interrupted".
+  {"type": "audio_pause"}             — speech onset detected during TTS playback; SUSPEND
+                                         audio playback immediately, before the barge-in is
+                                         confirmed. Followed by either "barge_in" (confirmed)
+                                         or "audio_resume" (false trigger / turn ended on its own).
+  {"type": "audio_resume"}            — the paused onset was not a real barge-in; RESUME
+                                         (un-suspend) playback where it left off.
+  {"type": "barge_in"}                — barge-in confirmed; stop audio playback fully (close
+                                         the context) and don't wait for "interrupted". Audio
+                                         was already paused via "audio_pause" at onset.
   {"type": "user_transcript", "text"} — what the barge-in speech was transcribed to,
                                          auto-submitted as the next prompt.
   {"type": "partial_transcript", "text"} — live, still-updating transcript of the
@@ -483,6 +489,11 @@ async def stream_session(websocket: WebSocket, session_id: str):
                                  # only then do we actually interrupt an in-flight turn. Without
                                  # this, brief noise/mic echo of the agent's own TTS onset was
                                  # enough to kill a real response before any audio played.
+    barge_in_ducked = False     # True while client playback is *paused* on speech onset but the
+                                 # barge-in hasn't been confirmed yet (onset-first audio stop). It
+                                 # must always be undone — either escalated to a full stop when the
+                                 # barge-in confirms, or resumed if the onset turns out to be a
+                                 # false trigger (echo) / the turn ends on its own.
     buffering = False
     speech_buffer = bytearray()
     buffering_started_at = 0.0
@@ -581,8 +592,17 @@ async def stream_session(websocket: WebSocket, session_id: str):
         active_turn_task = asyncio.create_task(session.handle_prompt(prompt_text, on_event))
         return active_turn_task
 
+    async def send_audio_pause():
+        await websocket.send_json({"type": "audio_pause"})
+
+    async def send_audio_resume():
+        await websocket.send_json({"type": "audio_resume"})
+
+    async def send_barge_in():
+        await websocket.send_json({"type": "barge_in"})
+
     async def handle_mic_frame(data: dict):
-        nonlocal barge_in_pending, barge_in_confirmed, buffering, speech_buffer, buffering_started_at, active_turn_task
+        nonlocal barge_in_pending, barge_in_confirmed, barge_in_ducked, buffering, speech_buffer, buffering_started_at, active_turn_task
         nonlocal barge_in_partial_inflight, barge_in_last_partial_at, preroll_buffer
         nonlocal voice_embedding
         audio_bytes = base64.b64decode(data.get("audio", ""))
@@ -602,6 +622,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         if event == "start" and not barge_in_pending:
             barge_in_pending = True
             barge_in_confirmed = False
+            barge_in_ducked = False
             buffering = True
             # Seed with the pre-roll ring FIRST — this is the audio from the
             # ~BARGE_IN_PREROLL_MS leading up to detection (the first word's
@@ -613,6 +634,18 @@ async def stream_session(websocket: WebSocket, session_id: str):
             barge_in_partial_inflight = False
             barge_in_last_partial_at = 0.0
 
+            # Onset-first audio stop: the instant VAD reports speech onset while a
+            # turn is still audible, pause client playback *before* confirming this
+            # is a real barge-in. Confirmation (required_ms, below) still gates the
+            # heavy teardown (cancel LLM, transcribe, submit new turn). Pausing
+            # removes the agent's voice from the speakers immediately — which also
+            # removes the echo source, so genuine user speech can then confirm
+            # cleanly, while a pure echo blip just gets resumed.
+            if active_turn_task is not None and not active_turn_task.done():
+                barge_in_ducked = True
+                log.info(f"⏸️  [session {session_id}] speech onset during playback — pausing audio (pending confirmation)")
+                await send_audio_pause()
+
         # Keep the pre-roll ring current on EVERY frame, buffering or not, and
         # trim it to the byte budget so it never grows unbounded. Done after the
         # "start" seed above so the seed reflects audio strictly before this frame.
@@ -622,16 +655,23 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
         if buffering:
             speech_buffer.extend(audio_bytes)
+            turn_in_flight = active_turn_task is not None and not active_turn_task.done()
+
+            # We ducked playback expecting a barge-in, but the turn has since ended
+            # on its own — there's nothing left to interrupt, so undo the duck.
+            if barge_in_ducked and not turn_in_flight:
+                barge_in_ducked = False
+                await send_audio_resume()
 
             if not barge_in_confirmed:
                 elapsed_ms = (time.monotonic() - buffering_started_at) * 1000
-                turn_in_flight = active_turn_task is not None and not active_turn_task.done()
                 required_ms = MIN_BARGE_IN_SPEECH_MS_DURING_PLAYBACK if session.tts_active else MIN_BARGE_IN_SPEECH_MS
                 if turn_in_flight and elapsed_ms >= required_ms:
                     barge_in_confirmed = True
+                    barge_in_ducked = False   # escalated to a full stop; the client closes its audio context
                     session.interrupt()   # sets the stop_event: in-flight LLM stream + TTS loop unwind on their own
-                    log.info(f"🔴 [session {session_id}] BARGE-IN detected — stopping playback, canceling in-flight generation")
-                    await websocket.send_json({"type": "barge_in"})
+                    log.info(f"🔴 [session {session_id}] BARGE-IN confirmed — canceling in-flight generation")
+                    await send_barge_in()
                 elif not turn_in_flight and elapsed_ms >= MIN_BARGE_IN_SPEECH_MS:
                     barge_in_confirmed = True
                     log.info(f"🎙️ [session {session_id}] speech detected — listening for the next turn")
@@ -665,6 +705,12 @@ async def stream_session(websocket: WebSocket, session_id: str):
             if event == "end" or timed_out:
                 if timed_out:
                     log.info(f"[session {session_id}] barge-in speech buffer hit {MAX_BARGE_IN_BUFFER_SEC}s cap, finalizing")
+                # Utterance finished without ever confirming a barge-in (e.g. a short
+                # false trigger / echo blip): make sure any lingering duck is resumed
+                # so the agent's paused audio doesn't stay silenced forever.
+                if barge_in_ducked and not barge_in_confirmed:
+                    barge_in_ducked = False
+                    await send_audio_resume()
                 buffering = False
                 pcm = bytes(speech_buffer)
                 speech_buffer = bytearray()
