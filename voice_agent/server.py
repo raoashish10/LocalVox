@@ -122,7 +122,7 @@ from pydantic import BaseModel
 from orchestrator import parse_session
 from agent_factory import create_agents, AgentConfig
 from session import MultiAgentSession, TurnEvent
-from tts import MODEL_META, get_model, default_voice
+from tts import MODEL_META, get_model, default_voice, OUTPUT_SAMPLE_RATE as TTS_OUTPUT_RATE
 from tools import TOOLS
 from vad import BargeInVAD, SAMPLE_RATE as VAD_SAMPLE_RATE
 import speaker_id
@@ -131,6 +131,18 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger(__name__)
 
 MAX_BARGE_IN_BUFFER_SEC = 8.0   # force-finalize a barge-in utterance if VAD never sees trailing silence
+BARGE_IN_FINALIZE_TIMEOUT_SEC = 12.0   # cap on how long we WAIT for speaker-embedding +
+                                 # transcription on one utterance before giving up and moving on.
+                                 # These run on the single-worker _whisper_executor and are
+                                 # individually fast in isolation (sub-second to a few seconds
+                                 # measured), but a real production hang was observed taking 100+
+                                 # seconds on live mic audio that couldn't be reproduced with
+                                 # synthetic test audio. NOTE: this bounds how long the *session*
+                                 # waits, not the underlying thread — Python can't force-kill a
+                                 # running thread, so a call that times out here keeps running on
+                                 # the executor's one worker in the background and still occupies
+                                 # it until it organically finishes; this stops the user from being
+                                 # stuck in silence, it doesn't free the executor early.
 MIN_BARGE_IN_SPEECH_MS = 350    # confirmed-speech duration required before an in-flight turn is
                                  # actually interrupted — filters out brief blips (e.g. the mic
                                  # picking up the agent's own TTS onset) that VAD's own onset
@@ -141,6 +153,9 @@ MIN_BARGE_IN_SPEECH_MS_DURING_PLAYBACK = 600   # higher bar while TTS audio is a
                                  # is far more likely than while just "thinking" pre-audio. Not a
                                  # fix for echo itself (that needs real AEC), just a mitigation
                                  # that requires a longer sustained utterance to fire during it.
+                                 # NOTE: this only delays the *full teardown* (cancel LLM, submit
+                                 # new turn) — audible playback is paused at raw onset regardless,
+                                 # well before this window elapses (see the audio_pause path).
 BARGE_IN_PREROLL_MS = 400       # how much mic audio to retain *before* VAD confirms speech-onset.
                                  # Silero's VADIterator only returns "start" a couple frames INTO the
                                  # utterance (after speech probability crosses threshold), so the attack
@@ -149,6 +164,12 @@ BARGE_IN_PREROLL_MS = 400       # how much mic audio to retain *before* VAD conf
                                  # the utterance buffer with it on "start", so the leading phonemes
                                  # survive to Whisper instead of being clipped. float32 @ 16kHz = 4
                                  # bytes/sample → 400ms ≈ 25600 bytes.
+MIN_ENROLL_AUDIO_SEC = 2.0      # minimum utterance length (raw capture, pre-trim) required to
+                                 # ENROLL the session voiceprint. Verification tolerates short
+                                 # utterances (embed() fails open below speaker_id.MIN_EMBED_SEC),
+                                 # but the print every later utterance is judged against deserves
+                                 # a higher bar — a snap enrollment off a one-word utterance was
+                                 # one of the ways the real user got locked out of their session.
 DICTATION_PARTIAL_INTERVAL_SEC = 0.8   # min gap between rolling-buffer re-transcriptions
 DICTATION_MIN_AUDIO_SEC = 0.3           # don't bother transcribing tiny buffers
 MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open this long — an
@@ -503,9 +524,65 @@ async def stream_session(websocket: WebSocket, session_id: str):
                                     # the audio leading up to VAD's "start" (see BARGE_IN_PREROLL_MS).
     barge_in_partial_inflight = False   # rolling live-transcript re-run, same pattern as dictation
     barge_in_last_partial_at = 0.0
+    utt_seed_bytes = 0          # how many bytes of pre-roll ring seeded the current utterance
+                                 # buffer at onset — pre-onset audio, which during playback is the
+                                 # agent's own TTS (echo). Whisper gets it (leading phonemes);
+                                 # the speaker embedding must NOT (identity contamination).
+    utt_during_playback = False  # True if the current utterance's onset overlapped agent audio
+                                  # (in-flight turn or the client still draining buffered TTS) —
+                                  # such audio is echo-suspect and never used for enrollment.
     voice_embedding: np.ndarray | None = None   # session's enrolled voiceprint (see speaker_id.py) —
                                                   # set from the first genuine hands-free/barge-in
                                                   # utterance, then every later one is checked against it
+
+    # Client-side playback estimate. The server streams TTS chunks far faster
+    # than real time and gets no playback-progress feedback from the browser, so
+    # a turn's task can be long done while the client still has SECONDS of queued
+    # audio. Barge-in decisions must treat that tail as "playback in flight" —
+    # this estimate (cumulative duration of float32@24kHz chunks sent, tracked
+    # against the wall clock, with pause bookkeeping) is how the server knows.
+    playback_until = 0.0             # est. monotonic ts when client-side playback drains
+    playback_paused_remaining = -1.0   # >=0 while playback is suspended via "audio_pause":
+                                        # seconds of queued audio frozen by the suspension
+
+    def client_audio_active() -> bool:
+        return playback_paused_remaining > 0 or time.monotonic() < playback_until
+
+    async def send_audio_pause():
+        nonlocal playback_paused_remaining
+        if playback_paused_remaining < 0:
+            playback_paused_remaining = max(0.0, playback_until - time.monotonic())
+        await websocket.send_json({"type": "audio_pause"})
+
+    async def send_audio_resume():
+        nonlocal playback_until, playback_paused_remaining
+        if playback_paused_remaining >= 0:
+            playback_until = time.monotonic() + playback_paused_remaining
+            playback_paused_remaining = -1.0
+        await websocket.send_json({"type": "audio_resume"})
+
+    async def send_barge_in():
+        # The client fully tears down its audio context on "barge_in" — whatever
+        # was queued (playing or paused) is gone.
+        nonlocal playback_until, playback_paused_remaining
+        playback_until = 0.0
+        playback_paused_remaining = -1.0
+        await websocket.send_json({"type": "barge_in"})
+
+    async def _safe_send(payload: dict):
+        # A background finalize task (see _finalize_barge_in) can still be
+        # running Whisper/Parakeet/speaker-embedding work after the client has
+        # disconnected — the socket closing doesn't cancel it. Sending on a
+        # closed ASGI connection raises; that's an expected race here (the
+        # connection died while we were mid-transcription), not a bug, so it's
+        # swallowed rather than logged as an error and left to crash the
+        # session's main receive loop.
+        if websocket.client_state != WebSocketState.CONNECTED:
+            return
+        try:
+            await websocket.send_json(payload)
+        except Exception:
+            pass
 
     # Rolling-buffer dictation state (manual mic button in PromptInput).
     dictation_active = False
@@ -514,6 +591,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
     dictation_last_partial_at = 0.0
 
     async def on_event(event: TurnEvent):
+        nonlocal playback_until, playback_paused_remaining
         try:
             if event.kind == "routing":
                 await websocket.send_json({
@@ -553,6 +631,14 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     "tool_calls": event.tool_calls,
                 })
             elif event.kind == "audio_chunk":
+                # Advance the client-playback estimate by this chunk's duration
+                # (raw float32 PCM @ TTS_OUTPUT_RATE — see tts.TTSModel.stream).
+                # While playback is suspended the queued audio grows instead.
+                chunk_sec = len(event.audio) / (4 * TTS_OUTPUT_RATE)
+                if playback_paused_remaining >= 0:
+                    playback_paused_remaining += chunk_sec
+                else:
+                    playback_until = max(playback_until, time.monotonic()) + chunk_sec
                 await websocket.send_json({
                     "type":           "audio_chunk",
                     "agent_id":       event.agent.agent_id,
@@ -592,19 +678,10 @@ async def stream_session(websocket: WebSocket, session_id: str):
         active_turn_task = asyncio.create_task(session.handle_prompt(prompt_text, on_event))
         return active_turn_task
 
-    async def send_audio_pause():
-        await websocket.send_json({"type": "audio_pause"})
-
-    async def send_audio_resume():
-        await websocket.send_json({"type": "audio_resume"})
-
-    async def send_barge_in():
-        await websocket.send_json({"type": "barge_in"})
-
     async def handle_mic_frame(data: dict):
         nonlocal barge_in_pending, barge_in_confirmed, barge_in_ducked, buffering, speech_buffer, buffering_started_at, active_turn_task
         nonlocal barge_in_partial_inflight, barge_in_last_partial_at, preroll_buffer
-        nonlocal voice_embedding
+        nonlocal voice_embedding, utt_seed_bytes, utt_during_playback
         audio_bytes = base64.b64decode(data.get("audio", ""))
         if not audio_bytes:
             return
@@ -630,18 +707,27 @@ async def stream_session(websocket: WebSocket, session_id: str):
             # does not yet include the current frame (the ring is updated below),
             # so appending audio_bytes right after won't double-count it.
             speech_buffer = bytearray(preroll_buffer)
+            utt_seed_bytes = len(speech_buffer)
             buffering_started_at = time.monotonic()
             barge_in_partial_inflight = False
             barge_in_last_partial_at = 0.0
+            # Echo-suspect if the agent could be audible right now: a turn is in
+            # flight (thinking or streaming) OR the client is still draining
+            # buffered TTS from an already-finished turn (client_audio_active —
+            # the task being done says nothing about the speakers being quiet).
+            utt_during_playback = (
+                (active_turn_task is not None and not active_turn_task.done())
+                or session.tts_active or client_audio_active()
+            )
 
-            # Onset-first audio stop: the instant VAD reports speech onset while a
-            # turn is still audible, pause client playback *before* confirming this
-            # is a real barge-in. Confirmation (required_ms, below) still gates the
-            # heavy teardown (cancel LLM, transcribe, submit new turn). Pausing
+            # Onset-first audio stop: the instant VAD reports speech onset while
+            # agent audio may be audible, pause client playback *before* confirming
+            # this is a real barge-in. Confirmation (required_ms, below) still gates
+            # the heavy teardown (cancel LLM, transcribe, submit new turn). Pausing
             # removes the agent's voice from the speakers immediately — which also
             # removes the echo source, so genuine user speech can then confirm
             # cleanly, while a pure echo blip just gets resumed.
-            if active_turn_task is not None and not active_turn_task.done():
+            if utt_during_playback:
                 barge_in_ducked = True
                 log.info(f"⏸️  [session {session_id}] speech onset during playback — pausing audio (pending confirmation)")
                 await send_audio_pause()
@@ -658,21 +744,47 @@ async def stream_session(websocket: WebSocket, session_id: str):
             turn_in_flight = active_turn_task is not None and not active_turn_task.done()
 
             # We ducked playback expecting a barge-in, but the turn has since ended
-            # on its own — there's nothing left to interrupt, so undo the duck.
-            if barge_in_ducked and not turn_in_flight:
+            # on its own AND the client has no (estimated) audio left queued —
+            # there's nothing left to interrupt or to keep silenced, undo the duck.
+            # (If paused audio IS still queued, it stays paused until this
+            # utterance's accept/reject decision at finalize — resuming it into
+            # the user's face mid-utterance would just re-create the echo.)
+            if barge_in_ducked and not turn_in_flight and not client_audio_active():
                 barge_in_ducked = False
                 await send_audio_resume()
 
             if not barge_in_confirmed:
-                elapsed_ms = (time.monotonic() - buffering_started_at) * 1000
-                required_ms = MIN_BARGE_IN_SPEECH_MS_DURING_PLAYBACK if session.tts_active else MIN_BARGE_IN_SPEECH_MS
-                if turn_in_flight and elapsed_ms >= required_ms:
+                # Stream-time, not wall-clock: mic frames arrive in bursts (they
+                # queue up behind the receive loop's inline transcription awaits,
+                # then drain in milliseconds), so wall-clock "elapsed since onset"
+                # can wildly under-read the captured speech. The buffered audio
+                # itself (minus the pre-roll seed) IS the utterance duration.
+                speech_ms = (len(speech_buffer) - utt_seed_bytes) / (VAD_SAMPLE_RATE * 4) * 1000
+                audible = session.tts_active or client_audio_active()
+                required_ms = MIN_BARGE_IN_SPEECH_MS_DURING_PLAYBACK if audible else MIN_BARGE_IN_SPEECH_MS
+                supersedes = turn_in_flight or client_audio_active()   # something to interrupt/replace
+                if supersedes and speech_ms >= required_ms:
                     barge_in_confirmed = True
-                    barge_in_ducked = False   # escalated to a full stop; the client closes its audio context
-                    session.interrupt()   # sets the stop_event: in-flight LLM stream + TTS loop unwind on their own
-                    log.info(f"🔴 [session {session_id}] BARGE-IN confirmed — canceling in-flight generation")
-                    await send_barge_in()
-                elif not turn_in_flight and elapsed_ms >= MIN_BARGE_IN_SPEECH_MS:
+                    if voice_embedding is None:
+                        # No voiceprint enrolled yet — nothing to verify against, so
+                        # cancel in-flight generation immediately (keeps barge-in snappy
+                        # pre-enrollment, exactly the behavior before voice-lock).
+                        barge_in_ducked = False   # escalated to a full stop; the client closes its audio context
+                        session.interrupt()   # sets the stop_event: in-flight LLM stream + TTS loop unwind on their own
+                        log.info(f"🔴 [session {session_id}] BARGE-IN confirmed — canceling in-flight generation")
+                        await send_barge_in()
+                    else:
+                        # A voice is enrolled: the interrupt is DEFERRED until this
+                        # utterance passes speaker verification at finalize — one
+                        # decision point per utterance. A voice that turns out not to
+                        # be the enrolled speaker must leave the in-flight turn fully
+                        # intact (generation keeps running; playback stays paused via
+                        # the onset duck and resumes on reject).
+                        log.info(f"🟡 [session {session_id}] barge-in speech confirmed — holding interrupt for speaker verification")
+                        if not barge_in_ducked:
+                            barge_in_ducked = True
+                            await send_audio_pause()
+                elif not supersedes and speech_ms >= MIN_BARGE_IN_SPEECH_MS:
                     barge_in_confirmed = True
                     log.info(f"🎙️ [session {session_id}] speech detected — listening for the next turn")
 
@@ -690,12 +802,17 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     async def _run_barge_in_partial():
                         nonlocal barge_in_partial_inflight
                         try:
-                            text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias)
-                            if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
-                                await websocket.send_json({"type": "partial_transcript", "text": text})
+                            text = await asyncio.wait_for(
+                                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias),
+                                timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
+                            )
+                            if text.strip():
+                                await _safe_send({"type": "partial_transcript", "text": text})
+                        except asyncio.TimeoutError:
+                            log.warning(f"[session {session_id}] barge-in partial transcription timed out "
+                                        f"after {BARGE_IN_FINALIZE_TIMEOUT_SEC:.0f}s, dropping this partial")
                         except Exception as e:
-                            if websocket.client_state == WebSocketState.CONNECTED:
-                                log.error(f"[session {session_id}] barge-in partial transcription error: {e}")
+                            log.error(f"[session {session_id}] barge-in partial transcription error: {e}")
                         finally:
                             barge_in_partial_inflight = False
 
@@ -705,55 +822,124 @@ async def stream_session(websocket: WebSocket, session_id: str):
             if event == "end" or timed_out:
                 if timed_out:
                     log.info(f"[session {session_id}] barge-in speech buffer hit {MAX_BARGE_IN_BUFFER_SEC}s cap, finalizing")
-                # Utterance finished without ever confirming a barge-in (e.g. a short
-                # false trigger / echo blip): make sure any lingering duck is resumed
-                # so the agent's paused audio doesn't stay silenced forever.
-                if barge_in_ducked and not barge_in_confirmed:
-                    barge_in_ducked = False
-                    await send_audio_resume()
                 buffering = False
                 pcm = bytes(speech_buffer)
                 speech_buffer = bytearray()
                 barge_in_pending = False
 
-                pcm_f32 = np.frombuffer(pcm, dtype=np.float32)
-                # Computed at most once per utterance and reused below for whichever of
-                # "verify" / "enroll" / "refine" applies — all three need the same
-                # embedding. embed() internally trims silence and returns None if what's
-                # left is too short to be reliable (see speaker_id.MIN_EMBED_SEC).
-                candidate = await loop.run_in_executor(_whisper_executor, speaker_id.embed, pcm_f32)
+                if not barge_in_confirmed:
+                    # Never crossed the confirmed-speech bar (short false trigger /
+                    # echo blip): drop it without transcribing. No executor work
+                    # involved, so this stays inline rather than backgrounded.
+                    if barge_in_ducked:
+                        barge_in_ducked = False
+                        await send_audio_resume()
+                    return
 
-                if voice_embedding is not None:
-                    # Already latched onto a voice this session — check the speaker
-                    # before paying for a Whisper call at all. Note: if this utterance
-                    # already triggered a barge-in (interrupt() fired at the timing
-                    # gate above, before we had enough audio to check identity), the
-                    # in-flight turn is already canceled by this point — a mismatch
-                    # here just means we don't replace it with a new one, rather than
-                    # undoing the interruption itself.
-                    if not speaker_id.matches(voice_embedding, candidate):
-                        log.info(f"[session {session_id}] speaker mismatch — ignoring utterance (not the enrolled voice)")
-                        return
+                # Speaker-embedding + transcription run on the single-worker
+                # _whisper_executor and are usually fast, but a real hang was
+                # observed taking 100+ seconds on live mic audio (see
+                # BARGE_IN_FINALIZE_TIMEOUT_SEC). Backgrounding this instead of
+                # awaiting it inline is the actual fix for that: handle_mic_frame
+                # is awaited straight from the WS receive loop, so awaiting a
+                # slow finalize here would freeze the ENTIRE session — no new
+                # mic_frames processed, no "interrupt" message handled, nothing
+                # — for however long that one call took. A backgrounded task lets
+                # the receive loop stay responsive regardless of how long this runs.
+                asyncio.create_task(_finalize_barge_in(pcm, utt_seed_bytes, utt_during_playback))
 
-                transcript = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias)
-                if transcript.strip():
-                    log.info(f"[session {session_id}] barge-in transcript: '{transcript}'")
-                    if voice_embedding is None:
-                        # First genuine utterance of the session — this is "you" from
-                        # here on. Only commits if there was enough audio for a reliable
-                        # print (candidate is None otherwise) — a short first utterance
-                        # just tries again next time rather than locking in a bad print.
-                        if candidate is not None:
-                            voice_embedding = candidate
-                            log.info(f"[session {session_id}] voice enrolled — will only respond to this speaker for the rest of the session")
-                    elif candidate is not None:
-                        # Confirmed match on a reliable-length utterance — fold it in
-                        # so the print stays current instead of frozen on utterance 1.
-                        voice_embedding = speaker_id.update(voice_embedding, candidate)
-                    await websocket.send_json({"type": "user_transcript", "text": transcript})
-                    active_turn_task = await start_turn(transcript)
-                else:
-                    log.info(f"[session {session_id}] barge-in speech transcribed to nothing, ignoring")
+    async def _finalize_barge_in(pcm: bytes, seed_bytes: int, during_playback: bool):
+        nonlocal barge_in_ducked, voice_embedding, active_turn_task
+
+        async def _resume_paused_playback():
+            # The utterance produced no new turn — un-pause whatever the onset
+            # duck silenced so the agent's audio doesn't stay suspended forever.
+            nonlocal barge_in_ducked
+            if barge_in_ducked:
+                barge_in_ducked = False
+                await send_audio_resume()
+
+        pcm_f32 = np.frombuffer(pcm, dtype=np.float32)
+        # Computed at most once per utterance and reused below for whichever of
+        # "verify" / "enroll" / "refine" applies — all three need the same
+        # embedding. embed() internally trims silence and returns None if what's
+        # left is too short to be reliable (see speaker_id.MIN_EMBED_SEC).
+        # The pre-roll seed is EXCLUDED here (Whisper still gets it below): it
+        # is pre-onset audio, which during playback is the agent's own TTS off
+        # the speakers — embedding it poisons the identity signal.
+        embed_pcm = pcm_f32[seed_bytes // 4:]
+        try:
+            candidate = await asyncio.wait_for(
+                loop.run_in_executor(_whisper_executor, speaker_id.embed, embed_pcm),
+                timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            log.warning(f"[session {session_id}] speaker-embedding timed out "
+                        f"after {BARGE_IN_FINALIZE_TIMEOUT_SEC:.0f}s, dropping this utterance")
+            await _resume_paused_playback()
+            return
+
+        if voice_embedding is not None and not speaker_id.matches(voice_embedding, candidate):
+            # THE single accept/reject decision for this utterance, made
+            # BEFORE anything downstream runs. Rejected → no interrupt (the
+            # confirm gate above deferred it), no Whisper, no router/LLM/TTS
+            # — the in-flight turn is untouched and its paused playback
+            # picks back up where the onset duck left it.
+            log.info(f"[session {session_id}] speaker mismatch — ignoring utterance (not the enrolled voice)")
+            await _safe_send({"type": "partial_transcript", "text": ""})   # clear any live partials it streamed
+            await _resume_paused_playback()
+            return
+
+        try:
+            transcript = await asyncio.wait_for(
+                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias),
+                timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            log.warning(f"[session {session_id}] barge-in transcription timed out "
+                        f"after {BARGE_IN_FINALIZE_TIMEOUT_SEC:.0f}s, dropping this utterance")
+            await _resume_paused_playback()
+            return
+
+        if not transcript.strip():
+            log.info(f"[session {session_id}] barge-in speech transcribed to nothing, ignoring")
+            await _resume_paused_playback()
+            return
+
+        log.info(f"[session {session_id}] barge-in transcript: '{transcript}'")
+        # Voiceprint bookkeeping — from CLEAN audio only. Enrolling (or
+        # EMA-refining) off an utterance that overlapped agent playback bakes
+        # TTS echo into the print, which can then lock the real user out of
+        # their own session (observed: a barge-in-enrolled print rejecting
+        # the very speaker who created it minutes later).
+        if candidate is not None and not during_playback:
+            if voice_embedding is None:
+                if len(embed_pcm) >= VAD_SAMPLE_RATE * MIN_ENROLL_AUDIO_SEC:
+                    # First genuine, clean, long-enough utterance — this is
+                    # "you" from here on. Anything shorter/dirtier just tries
+                    # again next time rather than locking in a bad print.
+                    voice_embedding = candidate
+                    log.info(f"[session {session_id}] voice enrolled — will only respond to this speaker for the rest of the session")
+            else:
+                # Confirmed match on a clean, reliable-length utterance — fold
+                # it in so the print stays current instead of frozen on
+                # whatever utterance it was enrolled from.
+                voice_embedding = speaker_id.update(voice_embedding, candidate)
+
+        await _safe_send({"type": "user_transcript", "text": transcript})
+
+        # Accepted: this utterance replaces whatever the agent was doing.
+        # If the interrupt was deferred pending verification (enrolled
+        # path), or the old turn's task is already done but the client is
+        # still draining its buffered audio (the task being done ≠ the
+        # speakers being quiet), the stale playback is killed HERE — and
+        # start_turn() then cancels + awaits the old generation — both
+        # strictly BEFORE the new turn's router/LLM ever runs.
+        if barge_in_ducked or client_audio_active():
+            barge_in_ducked = False
+            log.info(f"🔴 [session {session_id}] BARGE-IN confirmed — canceling in-flight generation")
+            await send_barge_in()
+        active_turn_task = await start_turn(transcript)
 
     async def finalize_dictation(reason: str):
         nonlocal dictation_active, dictation_buffer
@@ -762,7 +948,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         dictation_buffer = bytearray()
         text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias)
         log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
-        await websocket.send_json({"type": "dictation_result", "text": text})
+        await _safe_send({"type": "dictation_result", "text": text})
 
     async def handle_dictation_frame(data: dict):
         nonlocal dictation_active, dictation_buffer, dictation_partial_inflight, dictation_last_partial_at
