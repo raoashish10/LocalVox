@@ -100,6 +100,7 @@ import asyncio
 import base64
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -150,15 +151,20 @@ MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open 
 # partials can't pile up and thrash CPU either.
 _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
 
-WHISPER_MODEL = "distil-small.en"   # distilled from large-v2 (not trained standalone like
-                                     # "small.en"), so it inherits accuracy from a much
-                                     # stronger teacher despite the small footprint — measured
-                                     # smaller on disk (320MB vs small.en's 464MB, int8) and
-                                     # consistently faster in this app's own benchmarks, with
-                                     # no accuracy regression observed. Same WhisperModel API,
-                                     # so the confidence-based hallucination gate below needs
-                                     # no changes. distil-medium.en is a documented step up in
-                                     # accuracy for ~2.5x the size/latency if this isn't enough.
+WHISPER_MODEL = "small.en"          # NOTE: switched off distil-small.en specifically to enable
+                                     # the per-session vocabulary bias (see build_vocab_bias /
+                                     # _transcribe_pcm_f32's `hotwords`). Distil-Whisper models
+                                     # drop prompt/context conditioning during distillation, so
+                                     # they IGNORE both `hotwords` and `initial_prompt` entirely
+                                     # — verified here: distil-small.en gave identical output with
+                                     # and without the bias, while small.en corrected "Bruxzer"→
+                                     # "BruxZir", "Glidewell dental"→"Glidewell Dental", etc. The
+                                     # standard small.en is ~464MB (vs 320MB) and a touch slower,
+                                     # but it's the smallest model that actually honors the domain
+                                     # bias this task is about. Same WhisperModel API, so the
+                                     # confidence-based hallucination gate below is unaffected.
+                                     # (Revert to "distil-small.en" if the biasing isn't wanted and
+                                     # raw speed/size matters more than proper-noun accuracy.)
 
 _whisper = None
 _whisper_lock = threading.Lock()
@@ -232,10 +238,68 @@ _DENYLIST_NO_SPEECH_FLOOR = 0.3   # softer than the hard 0.6 reject above
 _DENYLIST_LOGPROB_CEILING = -0.5  # softer than the hard -1.0 reject above
 
 
-def _transcribe_pcm_f32(pcm_bytes: bytes) -> str:
+# Common words that get capitalized purely by sentence/list position and
+# would otherwise pollute the domain-vocabulary bias with generic noise. Kept
+# lowercase for O(1) membership checks against a stripped token.
+_BIAS_STOPWORDS = {
+    "you", "your", "the", "a", "an", "i", "we", "they", "he", "she", "it",
+    "this", "that", "these", "those", "and", "or", "but", "if", "when", "help",
+    "please", "hello", "hi", "thanks", "thank", "yes", "no", "ok", "okay",
+    "as", "for", "with", "about", "here", "there", "what", "who", "how", "why",
+    "our", "their", "his", "her", "its", "my", "me", "us", "them", "so",
+    "you're", "you'll", "i'm", "let", "let's",
+}
+_BIAS_MAX_CHARS = 400   # keep well under Whisper's practical hotwords token budget
+
+
+def build_vocab_bias(agents) -> str:
+    """Extract a domain-vocabulary bias string from a session's agent personas
+    (and names) so Whisper can be steered toward context-specific proper nouns
+    it would otherwise mis-transcribe (e.g. "Glidewell Dental").
+
+    Heuristic: pull capitalized word sequences (single or multi-word) out of
+    each agent's name + persona, drop position-only capitalizations (sentence
+    starts like "You"/"Here", via a stopword filter), dedupe preserving order,
+    and cap total length to stay within Whisper's practical prompt budget.
+    Returns "" when nothing useful is found — callers then behave exactly as
+    before (no bias)."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for agent in agents or []:
+        blob = f"{getattr(agent, 'name', '')}. {getattr(agent, 'persona', '')}"
+        # Runs of Capitalized words, allowing possessives and internal
+        # connectors so multi-word proper nouns survive intact
+        # (e.g. "Glidewell Dental", "BruxZir").
+        for match in re.findall(r"[A-Z][A-Za-z0-9]*(?:['’]s|[\s&/-]+[A-Z][A-Za-z0-9]*)*", blob):
+            phrase = " ".join(match.split())   # normalize internal whitespace
+            words = phrase.split()
+            # A lone capitalized token is only kept if it isn't a common word
+            # capitalized by position; multi-word phrases are almost always
+            # genuine proper nouns, so keep those as-is.
+            if len(words) == 1 and words[0].lower().rstrip("’'s") in _BIAS_STOPWORDS:
+                continue
+            key = phrase.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            terms.append(phrase)
+
+    bias = ", ".join(terms)
+    if len(bias) > _BIAS_MAX_CHARS:
+        bias = bias[:_BIAS_MAX_CHARS].rsplit(", ", 1)[0]
+    return bias
+
+
+def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "") -> str:
     """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in
     mic stream. Same Whisper model as /transcribe, just fed an in-memory
     array instead of an uploaded file.
+
+    ``hotwords`` is an optional domain-vocabulary bias string (see
+    build_vocab_bias). When non-empty it's handed to faster-whisper's
+    ``hotwords`` param to steer decoding toward session-specific proper nouns;
+    the "" default preserves the original unbiased behavior for every caller
+    that doesn't supply one.
 
     Rejects likely hallucinations using segment-level confidence metadata
     (no_speech_prob, avg_logprob, compression_ratio) plus a denylist, rather
@@ -247,6 +311,7 @@ def _transcribe_pcm_f32(pcm_bytes: bytes) -> str:
     model = _get_whisper()
     segments, _ = model.transcribe(
         audio, language="en", vad_filter=True, condition_on_previous_text=False,
+        hotwords=hotwords or None,
     )
     segments = list(segments)
     if not segments:
@@ -382,6 +447,15 @@ async def stream_session(websocket: WebSocket, session_id: str):
     loop = asyncio.get_event_loop()
     vad = BargeInVAD()
     dictation_vad = BargeInVAD()   # separate hysteresis state from the barge-in `vad` above
+
+    # Domain-vocabulary bias for this session's Whisper calls — built once here
+    # (not per frame) from the agents' names + personas, then passed as hotwords
+    # into every _transcribe_pcm_f32 call below so context-specific proper nouns
+    # (e.g. "Glidewell Dental") transcribe correctly. "" when nothing extractable,
+    # which leaves transcription behavior unchanged.
+    vocab_bias = build_vocab_bias(session.agents)
+    if vocab_bias:
+        log.info(f"[session {session_id}] ASR vocab bias: {vocab_bias!r}")
 
     # Turn lifecycle: each turn (routing + all agents' text/TTS) runs as its own
     # background task so this handler's receive loop stays free to read
@@ -549,7 +623,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     async def _run_barge_in_partial():
                         nonlocal barge_in_partial_inflight
                         try:
-                            text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot)
+                            text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias)
                             if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
                                 await websocket.send_json({"type": "partial_transcript", "text": text})
                         except Exception as e:
@@ -588,7 +662,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                         log.info(f"[session {session_id}] speaker mismatch — ignoring utterance (not the enrolled voice)")
                         return
 
-                transcript = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm)
+                transcript = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias)
                 if transcript.strip():
                     log.info(f"[session {session_id}] barge-in transcript: '{transcript}'")
                     if voice_embedding is None:
@@ -613,7 +687,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         dictation_active = False
         pcm = bytes(dictation_buffer)
         dictation_buffer = bytearray()
-        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm)
+        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias)
         log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
         await websocket.send_json({"type": "dictation_result", "text": text})
 
@@ -647,7 +721,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         async def _run_partial():
             nonlocal dictation_partial_inflight
             try:
-                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot)
+                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias)
                 if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
                     await websocket.send_json({"type": "partial_transcript", "text": text})
             except Exception as e:
