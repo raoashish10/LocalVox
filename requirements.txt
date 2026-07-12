@@ -18,7 +18,9 @@ langchain-core>=0.3.0
 ddgs>=9.0.0   # PyPI renamed "duckduckgo-search" to this; the old name is a broken/deprecated shim
 sounddevice>=0.5.0
 soundfile>=0.12.0
-faster-whisper>=1.0.0
+faster-whisper>=1.0.0   # STT fallback backend (STT_BACKEND=whisper)
+parakeet-mlx>=0.5.0     # default STT backend on Apple Silicon (NVIDIA Parakeet TDT via MLX/Metal)
+rapidfuzz>=3.0.0        # post-ASR vocab correction for Parakeet (no hotwords support)
 kokoro>=0.9.0
 piper-tts>=1.4.0
 librosa>=0.10.0

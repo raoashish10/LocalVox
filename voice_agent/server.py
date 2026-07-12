@@ -189,6 +189,26 @@ _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whispe
 # Pre-roll ring byte budget: float32 (4 bytes) @ 16kHz. Trimmed to this on every mic frame.
 BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
 
+# ── STT backend selection ────────────────────────────────────────────────────
+# "parakeet" (default): NVIDIA Parakeet TDT 0.6B v2 via parakeet-mlx, running on
+# the Apple GPU (MLX/Metal). Measured on this M2: ~370ms for a 0.5s barge-in
+# clip and ~600ms for a ~5s utterance (warm) — 3–4× faster than the Whisper
+# small.en CPU path it replaces, and it moves STT off the P-cores that VAD/TTS
+# need. Being a transducer, it emits *nothing* on silence/noise (verified: a 2s
+# silent buffer yields zero tokens), which structurally kills the "Thank you for
+# watching!" hallucination class the avg_logprob gate was fighting. It exposes
+# per-token confidence (used by the gate below) but has NO hotwords/prompt
+# biasing, so the per-session vocab bias is applied as a post-ASR fuzzy
+# correction instead (see _apply_vocab_correction).
+# "whisper": the previous faster-whisper small.en path, kept as a fallback
+# (set STT_BACKEND=whisper). Also used automatically if Parakeet fails to load.
+STT_BACKEND = os.getenv("STT_BACKEND", "parakeet").strip().lower()
+PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
+_parakeet_disabled = False   # flipped True if Parakeet load/transcribe fails → stick with Whisper
+
+def _stt_use_parakeet() -> bool:
+    return STT_BACKEND == "parakeet" and not _parakeet_disabled
+
 WHISPER_MODEL = "small.en"          # NOTE: switched off distil-small.en specifically to enable
                                      # the per-session vocabulary bias (see build_vocab_bias /
                                      # _transcribe_pcm_f32's `hotwords`). Distil-Whisper models
@@ -220,6 +240,24 @@ def _get_whisper():
     return _whisper
 
 
+_parakeet = None
+_parakeet_lock = threading.Lock()
+
+def _get_parakeet():
+    # MUST be called on the _whisper_executor thread (see _warm_parakeet): MLX
+    # state is thread-local, so the model has to be loaded and used on one thread.
+    global _parakeet
+    if _parakeet is None:
+        with _parakeet_lock:
+            if _parakeet is None:
+                from parakeet_mlx import from_pretrained
+                log.info(f"Loading Parakeet {PARAKEET_MODEL}…")
+                t0 = time.perf_counter()
+                _parakeet = from_pretrained(PARAKEET_MODEL)   # bf16, ~1.2GB resident
+                log.info(f"Parakeet loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
+    return _parakeet
+
+
 def _warm_models():
     """Load all TTS models + Whisper in background threads so they're ready on first request."""
     def _load_tts(model_id: str):
@@ -231,7 +269,31 @@ def _warm_models():
         except Exception as e:
             log.warning(f"[warmup] {model_id} failed: {e}")
 
-    def _load_whisper():
+    def _warm_parakeet():
+        # Runs ON the STT executor thread — this is load-bearing, not incidental.
+        # MLX device/stream state is thread-local, so the model MUST be loaded on
+        # the same single thread every transcription later runs on, or inference
+        # dies with "There is no Stream(cpu, N) in current thread." _whisper_executor
+        # is a 1-worker pool (one persistent thread) that all four transcribe call
+        # sites already use, so loading here pins model + inference to one thread.
+        # The first inference also pays MLX kernel compilation (~10s cold vs ~0.4s
+        # warm), so warm with a real transcribe, not just a weight load.
+        import mlx.core as mx
+        model = _get_parakeet()
+        with model.transcribe_stream(context_size=(256, 256)) as s:
+            s.add_audio(mx.array(np.zeros(VAD_SAMPLE_RATE, dtype=np.float32)))
+            _ = s.result
+
+    def _load_stt():
+        if STT_BACKEND == "parakeet":
+            try:
+                _whisper_executor.submit(_warm_parakeet).result()
+                log.info("[warmup] parakeet ready")
+                return
+            except Exception as e:
+                global _parakeet_disabled
+                _parakeet_disabled = True
+                log.warning(f"[warmup] parakeet failed ({e}); falling back to Whisper")
         try:
             _get_whisper()
             log.info("[warmup] whisper ready")
@@ -254,7 +316,7 @@ def _warm_models():
 
     for mid in MODEL_META:
         threading.Thread(target=_load_tts, args=(mid,), daemon=True, name=f"warmup-{mid}").start()
-    threading.Thread(target=_load_whisper, daemon=True, name="warmup-whisper").start()
+    threading.Thread(target=_load_stt, daemon=True, name="warmup-stt").start()
     threading.Thread(target=_load_vad, daemon=True, name="warmup-vad").start()
     threading.Thread(target=_load_speaker_id, daemon=True, name="warmup-speaker-id").start()
 
@@ -328,24 +390,112 @@ def build_vocab_bias(agents) -> str:
     return bias
 
 
+# Parakeet has no hotwords/prompt biasing, so the per-session vocab bias is
+# applied AFTER decoding: for each canonical term, slide a same-length word
+# window over the transcript and, when it's a close-but-not-exact fuzzy match,
+# rewrite it to the canonical form. This recovers the "Bruxzer"→"BruxZir",
+# "glidewell dental"→"Glidewell Dental" corrections the Whisper `hotwords` path
+# gave, and — unlike hotwords — it can never steer the decoder into inventing a
+# bias term that wasn't spoken (it only rewrites something already transcribed).
+_VOCAB_FUZZY_THRESHOLD = 85   # rapidfuzz ratio (0-100); below this we leave the transcript alone
+
+def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB_FUZZY_THRESHOLD) -> str:
+    if not text or not terms:
+        return text
+    from rapidfuzz import fuzz
+    words = text.split()
+    lower = [w.strip(".,!?;:'\"").lower() for w in words]
+    for term in terms:
+        if len(term) < 4:       # too short — fuzzy-matches too eagerly
+            continue
+        tw = term.split()
+        n = len(tw)
+        term_lc = term.lower()
+        i = 0
+        while i + n <= len(words):
+            last = words[i + n - 1]
+            trailing = last[len(last.rstrip(".,!?;:")):]   # trailing punctuation, if any
+            current = words[i:i + n - 1] + [last[:len(last) - len(trailing)]]
+            if current == tw:                # already canonical (case-sensitive) — leave it
+                i += n
+                continue
+            if fuzz.ratio(" ".join(lower[i:i + n]), term_lc) >= threshold:
+                words[i:i + n] = tw
+                words[i + n - 1] += trailing  # restore the window's trailing punctuation
+                lower[i:i + n] = [w.lower() for w in tw]
+                i += n
+            else:
+                i += 1
+    return " ".join(words)
+
+
+# Parakeet confidence gate. It emits nothing on silence, so the empty-token case
+# below is the common reject; these thresholds are a secondary guard against
+# low-confidence garble (e.g. a clipped onset). Placeholders — recalibrate by
+# replaying saved barge-in clips that previously produced hallucinations.
+_PARAKEET_MEAN_CONF_FLOOR = 0.55
+_PARAKEET_SHORT_TOKEN_MAX = 3     # "short utterance" = ≤ this many tokens
+_PARAKEET_SHORT_MIN_CONF = 0.35   # a short clip needs at least this on its weakest token
+_PARAKEET_DENYLIST_CONF_CEIL = 0.75
+
+
+def _transcribe_parakeet(audio: np.ndarray, hotwords: str = "") -> str:
+    """Transcribe with Parakeet TDT (MLX). Rejects likely garble via per-token
+    confidence rather than Whisper's no_speech/logprob/compression signals, then
+    applies the vocab bias as a post-ASR fuzzy correction (no hotwords support)."""
+    import mlx.core as mx
+    model = _get_parakeet()
+    with model.transcribe_stream(context_size=(256, 256)) as s:
+        s.add_audio(mx.array(audio))
+        result = s.result
+
+    tokens = [tk for sent in result.sentences for tk in sent.tokens]
+    if not tokens:
+        return ""   # transducer emits nothing on silence/noise — the common reject
+    text = result.text.strip()
+    confs = [tk.confidence for tk in tokens]
+    mean_conf = sum(confs) / len(confs)
+    min_conf = min(confs)
+
+    if mean_conf < _PARAKEET_MEAN_CONF_FLOOR:
+        log.info(f"[parakeet] rejected (mean_conf={mean_conf:.2f}): {text!r}")
+        return ""
+    if len(tokens) <= _PARAKEET_SHORT_TOKEN_MAX and min_conf < _PARAKEET_SHORT_MIN_CONF:
+        log.info(f"[parakeet] rejected (short, min_conf={min_conf:.2f}): {text!r}")
+        return ""
+    if text.lower().strip(" .!?") in _HALLUCINATION_DENYLIST and mean_conf < _PARAKEET_DENYLIST_CONF_CEIL:
+        log.info(f"[parakeet] rejected (denylist, mean_conf={mean_conf:.2f}): {text!r}")
+        return ""
+
+    terms = [t for t in hotwords.split(", ") if t] if hotwords else []
+    return _apply_vocab_correction(text, terms)
+
+
 def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "") -> str:
-    """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in
-    mic stream. Same Whisper model as /transcribe, just fed an in-memory
-    array instead of an uploaded file.
-
-    ``hotwords`` is an optional domain-vocabulary bias string (see
-    build_vocab_bias). When non-empty it's handed to faster-whisper's
-    ``hotwords`` param to steer decoding toward session-specific proper nouns;
-    the "" default preserves the original unbiased behavior for every caller
-    that doesn't supply one.
-
-    Rejects likely hallucinations using segment-level confidence metadata
-    (no_speech_prob, avg_logprob, compression_ratio) plus a denylist, rather
-    than trusting every transcript Whisper hands back — a long, mostly-silent
-    buffer can otherwise produce a confident-sounding phrase no one said."""
+    """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in mic
+    stream. Dispatches to the active STT backend (see STT_BACKEND): Parakeet by
+    default, Whisper as fallback. ``hotwords`` is the per-session vocab bias (see
+    build_vocab_bias) — fed to Whisper's ``hotwords`` param, or applied as a
+    post-ASR fuzzy correction under Parakeet. Both backends reject likely
+    hallucinations before returning."""
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
     if len(audio) < VAD_SAMPLE_RATE * 0.2:
         return ""   # too short to be a real utterance
+    if _stt_use_parakeet():
+        try:
+            return _transcribe_parakeet(audio, hotwords)
+        except Exception as e:
+            global _parakeet_disabled
+            _parakeet_disabled = True
+            log.warning(f"[parakeet] transcribe failed ({e}); falling back to Whisper")
+    return _transcribe_whisper(audio, hotwords)
+
+
+def _transcribe_whisper(audio: np.ndarray, hotwords: str = "") -> str:
+    """faster-whisper path. Rejects likely hallucinations using segment-level
+    confidence metadata (no_speech_prob, avg_logprob, compression_ratio) plus a
+    denylist, rather than trusting every transcript Whisper hands back — a long,
+    mostly-silent buffer can otherwise produce a confident phrase no one said."""
     model = _get_whisper()
     segments, _ = model.transcribe(
         audio, language="en", vad_filter=True, condition_on_previous_text=False,
