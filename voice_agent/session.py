@@ -92,7 +92,14 @@ class MultiAgentSession:
             log.info(f"[{agent.name}] model → {model_id}")
 
     async def handle_prompt(self, prompt: str, on_event: EventCallback):
-        self._stop_event.clear()
+        # A FRESH event per turn, ASSIGNED rather than cleared: interrupt()
+        # always targets the newest turn via self._stop_event, while a previous
+        # turn that outlived start_turn's wind-down timeout keeps checking its
+        # own (still-set) event captured below. Clearing one shared event here
+        # used to *revive* that old turn's TTS loop mid-unwind — its audio
+        # chunks kept streaming to the client well into the next turn.
+        stop_event = threading.Event()
+        self._stop_event = stop_event
 
         loop = asyncio.get_event_loop()
         if len(self.agents) == 1:
@@ -122,7 +129,7 @@ class MultiAgentSession:
         last_response: tuple[str, str] | None = None
 
         for match in matches:
-            if self._stop_event.is_set():
+            if stop_event.is_set():
                 await on_event(TurnEvent(kind="interrupted"))
                 return
 
@@ -182,7 +189,7 @@ class MultiAgentSession:
 
             self.tts_active = True
             tts_task = asyncio.create_task(
-                _stream_tts_chunks(agent, chunk_queue, self._stop_event, on_event, turn_id)
+                _stream_tts_chunks(agent, chunk_queue, stop_event, on_event, turn_id)
             )
             try:
                 # Only the new message goes in "messages" — the checkpointer
@@ -206,7 +213,7 @@ class MultiAgentSession:
                         # AgentState because the checkpointer serializes graph state
                         # after every step, and neither a threading.Event nor a
                         # callable is serializable.
-                        "cancel_event": self._stop_event,
+                        "cancel_event": stop_event,
                         "on_tool_start": on_tool_start,
                         "on_text_chunk": on_text_chunk,
                     },
@@ -214,7 +221,7 @@ class MultiAgentSession:
             finally:
                 await chunk_queue.put(None)   # sentinel: no more sentences this turn
 
-            if state.get("canceled") or self._stop_event.is_set():
+            if state.get("canceled") or stop_event.is_set():
                 log.info(f"[{agent.name}] turn canceled by barge-in mid-generation")
                 await tts_task
                 self.tts_active = False
