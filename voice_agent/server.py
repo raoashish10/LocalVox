@@ -135,6 +135,14 @@ MIN_BARGE_IN_SPEECH_MS_DURING_PLAYBACK = 600   # higher bar while TTS audio is a
                                  # is far more likely than while just "thinking" pre-audio. Not a
                                  # fix for echo itself (that needs real AEC), just a mitigation
                                  # that requires a longer sustained utterance to fire during it.
+BARGE_IN_PREROLL_MS = 400       # how much mic audio to retain *before* VAD confirms speech-onset.
+                                 # Silero's VADIterator only returns "start" a couple frames INTO the
+                                 # utterance (after speech probability crosses threshold), so the attack
+                                 # of the first word is already gone by the time buffering would begin.
+                                 # We keep a rolling ring of the most recent audio at ALL times and seed
+                                 # the utterance buffer with it on "start", so the leading phonemes
+                                 # survive to Whisper instead of being clipped. float32 @ 16kHz = 4
+                                 # bytes/sample → 400ms ≈ 25600 bytes.
 DICTATION_PARTIAL_INTERVAL_SEC = 0.8   # min gap between rolling-buffer re-transcriptions
 DICTATION_MIN_AUDIO_SEC = 0.3           # don't bother transcribing tiny buffers
 MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open this long — an
@@ -150,6 +158,9 @@ MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open 
 # compute, and its single worker naturally serializes transcriptions so
 # partials can't pile up and thrash CPU either.
 _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
+
+# Pre-roll ring byte budget: float32 (4 bytes) @ 16kHz. Trimmed to this on every mic frame.
+BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
 
 WHISPER_MODEL = "small.en"          # NOTE: switched off distil-small.en specifically to enable
                                      # the per-session vocabulary bias (see build_vocab_bias /
@@ -475,6 +486,10 @@ async def stream_session(websocket: WebSocket, session_id: str):
     buffering = False
     speech_buffer = bytearray()
     buffering_started_at = 0.0
+    preroll_buffer = bytearray()   # rolling ring of the most recent ~BARGE_IN_PREROLL_MS of mic
+                                    # audio, kept up to date on EVERY mic_frame regardless of
+                                    # buffering state, so the utterance buffer can be seeded with
+                                    # the audio leading up to VAD's "start" (see BARGE_IN_PREROLL_MS).
     barge_in_partial_inflight = False   # rolling live-transcript re-run, same pattern as dictation
     barge_in_last_partial_at = 0.0
     voice_embedding: np.ndarray | None = None   # session's enrolled voiceprint (see speaker_id.py) —
@@ -568,7 +583,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
     async def handle_mic_frame(data: dict):
         nonlocal barge_in_pending, barge_in_confirmed, buffering, speech_buffer, buffering_started_at, active_turn_task
-        nonlocal barge_in_partial_inflight, barge_in_last_partial_at
+        nonlocal barge_in_partial_inflight, barge_in_last_partial_at, preroll_buffer
         nonlocal voice_embedding
         audio_bytes = base64.b64decode(data.get("audio", ""))
         if not audio_bytes:
@@ -588,10 +603,22 @@ async def stream_session(websocket: WebSocket, session_id: str):
             barge_in_pending = True
             barge_in_confirmed = False
             buffering = True
-            speech_buffer = bytearray()
+            # Seed with the pre-roll ring FIRST — this is the audio from the
+            # ~BARGE_IN_PREROLL_MS leading up to detection (the first word's
+            # attack, which VAD only confirmed a few frames late). preroll_buffer
+            # does not yet include the current frame (the ring is updated below),
+            # so appending audio_bytes right after won't double-count it.
+            speech_buffer = bytearray(preroll_buffer)
             buffering_started_at = time.monotonic()
             barge_in_partial_inflight = False
             barge_in_last_partial_at = 0.0
+
+        # Keep the pre-roll ring current on EVERY frame, buffering or not, and
+        # trim it to the byte budget so it never grows unbounded. Done after the
+        # "start" seed above so the seed reflects audio strictly before this frame.
+        preroll_buffer.extend(audio_bytes)
+        if len(preroll_buffer) > BARGE_IN_PREROLL_BYTES:
+            del preroll_buffer[:-BARGE_IN_PREROLL_BYTES]
 
         if buffering:
             speech_buffer.extend(audio_bytes)
