@@ -17,6 +17,69 @@ log = logging.getLogger(__name__)
 
 CLAUDE_MODEL = "claude-haiku-4-5-20251001"
 
+REWRITE_SYSTEM = """
+You rewrite a user's latest message into a standalone, self-contained query.
+
+You are given the recent conversation and the user's latest message. That
+message is often a vague follow-up that only makes sense in context — e.g.
+"yes, give me more of those", "what about the second one?", "and the price?",
+"tell me more". A downstream routing engine sees ONLY your rewrite, with no
+conversation history, so it must stand on its own.
+
+Rewrite the latest message into a single self-contained sentence that captures
+what the user actually wants, resolving pronouns and ellipsis ("those", "it",
+"that one", "more") using the conversation. Rules:
+- Preserve the user's original intent and language. Do NOT answer the question,
+  add new facts, or invent specifics that aren't in the conversation.
+- If the latest message is ALREADY self-contained, return it unchanged.
+- Keep it short — one sentence.
+
+Return ONLY the rewritten query text — no quotes, no preamble, no explanation.
+"""
+
+_REWRITE_HISTORY_TURNS = 8   # recent turns fed to the rewriter — enough for coreference, cheap to send
+
+
+def rewrite_query(prompt: str, history: list[tuple[str, str]]) -> str:
+    """Resolve a vague follow-up into a standalone query using recent conversation
+    history, so the (stateless) router can route it correctly. Best-effort: returns
+    ``prompt`` unchanged when there's no history, no API key, or the call fails —
+    routing is never blocked on the rewrite."""
+    if not history:
+        return prompt   # first turn — nothing to resolve against
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not api_key:
+        return prompt
+
+    from anthropic import Anthropic
+    client = Anthropic(api_key=api_key)
+
+    transcript = "\n".join(f"{speaker}: {text}" for speaker, text in history[-_REWRITE_HISTORY_TURNS:])
+    user_message = (
+        f"Conversation so far:\n{transcript}\n\n"
+        f"Latest user message: {prompt}\n\n"
+        f"Standalone rewrite:"
+    )
+
+    try:
+        resp = client.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=120,
+            system=REWRITE_SYSTEM,
+            messages=[{"role": "user", "content": user_message}],
+        )
+        rewritten = resp.content[0].text.strip().strip('"').strip()
+    except Exception as e:
+        log.warning(f"Query rewrite failed ({e}); routing on original prompt")
+        return prompt
+
+    if not rewritten:
+        return prompt
+    if rewritten != prompt:
+        log.info(f"Query rewrite: {prompt!r} → {rewritten!r}")
+    return rewritten
+
+
 ROUTER_SYSTEM = """
 You are a routing engine for a multi-agent platform.
 

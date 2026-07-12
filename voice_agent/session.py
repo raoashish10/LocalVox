@@ -21,7 +21,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from agent_factory import AgentConfig
 from agent import build_agent
-from router import route
+from router import route, rewrite_query
 from memory import SharedMemory
 
 log = logging.getLogger(__name__)
@@ -65,6 +65,10 @@ class MultiAgentSession:
         self._thread_id = str(uuid.uuid4())
         self._graphs = {a.agent_id: build_agent(a, checkpointer=self._checkpointer) for a in agents}
         self._memory = SharedMemory()
+        # Lightweight running transcript of (speaker, text) turns — "User" for the
+        # user, the agent name for a response. Consumed by rewrite_query to resolve
+        # vague follow-ups ("give me more of those") into standalone routing queries.
+        self._history: list[tuple[str, str]] = []
         self._stop_event = threading.Event()
         self.tts_active = False   # True while TTS audio is actively streaming to the client
 
@@ -94,10 +98,21 @@ class MultiAgentSession:
         if len(self.agents) == 1:
             # Routing is only ever "which agent" — with exactly one, that
             # question has one answer. Skipping the LLM round-trip here saves
-            # ~1-1.5s of pure dead air on every single-agent turn.
+            # ~1-1.5s of pure dead air on every single-agent turn. (No routing
+            # means no need to rewrite the query for the router either.)
             matches = [{"agent_id": self.agents[0].agent_id, "reason": ""}]
         else:
-            matches = await loop.run_in_executor(None, route, prompt, self.agents)
+            # The router is stateless — it sees only the prompt. Rewrite a vague
+            # follow-up ("yes, give me more of those") into a standalone query
+            # using conversation history first, so it routes on real intent
+            # rather than guessing. Best-effort: falls back to `prompt` on first
+            # turn / any failure. The agent itself still gets the ORIGINAL prompt
+            # (it resolves references naturally from its shared history).
+            routing_query = await loop.run_in_executor(None, rewrite_query, prompt, list(self._history))
+            matches = await loop.run_in_executor(None, route, routing_query, self.agents)
+
+        # Record the user turn AFTER the rewrite (which needs only prior turns).
+        self._history.append(("User", prompt))
 
         if not matches:
             await on_event(TurnEvent(kind="no_match", text="No agent matched this prompt."))
@@ -214,6 +229,7 @@ class MultiAgentSession:
             # (LangGraph merged it via the add_messages reducer) and already
             # checkpointed under self._thread_id — nothing to append here.
             last_response = (agent.name, text)
+            self._history.append((agent.name, text))   # feeds rewrite_query on later turns
 
             # Fire-and-forget: extract_and_store makes its own Anthropic call,
             # and blocking turn_text on it meant a fast reply could sit waiting
