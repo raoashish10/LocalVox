@@ -46,13 +46,17 @@ MIN_EMBED_SEC = 1.0   # measured against actual TTS'd short interjections ("Stop
                        # "Wait, no.") trimming down to ~0.75-0.9s of voiced audio — below
                        # this, treat it as unverifiable and fail open (see matches()) rather
                        # than embed noise and risk a false reject on a real short utterance
-SIMILARITY_THRESHOLD = 0.65   # cosine similarity below this = "not the enrolled speaker".
-                               # Calibrated against synthesized same/different-speaker pairs
-                               # (post-trim): same-speaker clustered ~0.85-0.87, different-
-                               # speaker ~0.52-0.56 — 0.65 sits in the gap with margin on
-                               # both sides. Real (non-synthetic) voices will vary more, so
-                               # nudge down if genuine speech starts getting rejected, or up
-                               # if other voices start slipping through.
+SIMILARITY_THRESHOLD = 0.60   # cosine similarity below this = "not the enrolled speaker".
+                               # Originally 0.65, calibrated against synthesized same/different-
+                               # speaker pairs (post-trim): same-speaker clustered ~0.85-0.87,
+                               # different-speaker ~0.52-0.56. Real voices vary far more than
+                               # the synthetic pairs — a live session was observed rejecting
+                               # the genuinely-enrolled speaker ("speaker mismatch" on the same
+                               # human minutes after enrollment), so this is nudged down per
+                               # the original calibration note. Still above the measured
+                               # different-speaker band; a false ACCEPT here costs an ignorable
+                               # extra answer, while a false REJECT locks the real user out of
+                               # their own session — err on the accept side.
 ENROLL_UPDATE_RATE = 0.25   # each verified match nudges the stored voiceprint toward the
                              # new sample (exponential moving average) — the single
                              # first-utterance snapshot may be short/noisy, so the print
