@@ -3,7 +3,8 @@ Multi-agent session with streaming TTS, interruption support, and inference metr
 
 Metrics emitted per turn:
   - model_load_ms: non-zero only when the TTS model was cold-loaded this turn
-  - ttfa_ms: wall-clock time from TTS start to first audio chunk sent to client
+  - ttfa_ms: TTS-only latency — first sentence handed to TTS → first audio chunk
+             (excludes LLM generate time; cold model load tracked as model_load_ms)
   - latency_ms: LLM inference time (already tracked)
 """
 
@@ -35,7 +36,7 @@ class TurnEvent:
     audio: bytes = b""
     latency_ms: float = 0.0
     routing_reason: str = ""
-    ttfa_ms: float = 0.0        # time to first audio chunk (ms)
+    ttfa_ms: float = 0.0        # TTS input→first-audio latency (ms); excludes LLM time
     model_load_ms: float = 0.0  # >0 only when model was cold-loaded this turn
     tool_calls: list = field(default_factory=list)   # tool names invoked this turn
     tool_latency_ms: float = 0.0
@@ -277,7 +278,14 @@ async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str
     this loop is audio-only) and synthesize + stream TTS for each chunk in
     arrival order. Runs concurrently with the LLM still generating later
     sentences, so ttfa_ms measures time-to-first-sentence-audio rather than
-    time-to-full-response-audio."""
+    time-to-full-response-audio.
+
+    The TTFA clock starts when the FIRST sentence is dequeued for synthesis, not
+    at coroutine entry — this loop otherwise blocks on chunk_queue.get() while
+    Claude streams sentence 1, and folding that LLM generate time into TTFA would
+    make it an LLM+TTS number. TTFA is thus the TTS engine's own input→first-audio
+    latency; the one-off cold model load is subtracted out and reported separately
+    as model_load_ms."""
     from tts import get_model, get_load_stats
 
     model_id = agent.model_id
@@ -286,7 +294,7 @@ async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str
 
     stats_before = get_load_stats(model_id)
     was_loaded = stats_before.loaded
-    t_start = time.perf_counter()
+    t_start = None            # set on the first dequeued sentence, NOT here — see docstring
     first_audio = True
     interrupted = False
 
@@ -297,6 +305,9 @@ async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str
         if stop_event.is_set():
             interrupted = True
             break
+
+        if t_start is None:      # first real sentence of this turn → start the TTS-only clock
+            t_start = time.perf_counter()
 
         # "text_chunk" already dispatched from on_text_chunk (session.py's
         # handle_prompt) the instant this sentence was generated — this loop
@@ -330,10 +341,13 @@ async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str
             ttfa = 0.0
             load_ms = 0.0
             if first_audio:
-                ttfa = (time.perf_counter() - t_start) * 1000
                 stats_after = get_load_stats(model_id)
                 if not was_loaded and stats_after.loaded:
                     load_ms = stats_after.load_ms
+                # TTS-only: on a cold turn the one-off model import runs inside
+                # stream() (after t_start), so subtract it — TTFA stays a warm-path
+                # synthesis latency and the cold cost lives in model_load_ms.
+                ttfa = (time.perf_counter() - t_start) * 1000 - load_ms
                 log.info(f"[{agent.name}/{model_id}] TTFA {ttfa:.0f}ms" +
                          (f"  cold-load {load_ms:.0f}ms" if load_ms else ""))
                 first_audio = False
