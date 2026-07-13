@@ -1,7 +1,6 @@
 # Core ML
 torch>=2.8.0
 transformers>=4.50.0
-einops>=0.8.0
 numpy>=1.26.0
 
 # Serving
@@ -31,7 +30,3 @@ onnxruntime>=1.18.0
 
 # Speaker verification — per-session voice lock for the hands-free mic
 resemblyzer>=0.1.4
-
-# Benchmark & dev
-accelerate>=1.0.0
-tqdm>=4.67.0
