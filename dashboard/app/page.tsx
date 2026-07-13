@@ -1,12 +1,13 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 import AgentCard from "@/components/AgentCard";
 import MessageFeed from "@/components/MessageFeed";
-import SessionInput from "@/components/SessionInput";
+import SessionInput, { AgentDef } from "@/components/SessionInput";
 import PromptInput from "@/components/PromptInput";
 import StatusBar from "@/components/StatusBar";
 import Sidebar from "@/components/Sidebar";
+import ToolsBar, { ToolInfo } from "@/components/ToolsBar";
 
 export type Agent = {
   agent_id: string;
@@ -31,27 +32,34 @@ export type Message = {
   latency_ms: number;
   routing_reason: string;
   isUser?: boolean;
+  tool_calls?: string[];
 };
 
 export type SessionState = "defining" | "starting" | "ready" | "thinking" | "speaking" | "error";
+export type MicState = "idle" | "listening" | "transcribing";
 
 export type SessionEntry = {
   id: string;
   name: string;
-  agentDefs: string;       // original text used to define agents
+  agentDefs: AgentDef[];   // user-defined agent specs
   agents: Agent[];
   messages: Message[];
   state: SessionState;
   backendId: string | null; // backend session_id
   error: string;
   activeAgentId: string | null;
+  micState: MicState;
+  liveTranscript: string;   // live partial transcript while micState === "listening"
+  activeTools: string[];    // tool names currently executing this turn (live, pre-turn_text)
+  awaitingReply: boolean;   // true from "routing" until the reply bubble is flushed into messages
+  listeningEnabled: boolean; // false pauses hands-free listening AND barge-in (mic_frame gate)
 };
 
 const API = "http://localhost:8000";
 let _counter = 0;
 const uid = () => `s${++_counter}`;
 
-function makeSession(name: string, agentDefs: string): SessionEntry {
+function makeSession(name: string, agentDefs: AgentDef[]): SessionEntry {
   return {
     id: uid(),
     name,
@@ -62,6 +70,11 @@ function makeSession(name: string, agentDefs: string): SessionEntry {
     backendId: null,
     error: "",
     activeAgentId: null,
+    micState: "idle",
+    liveTranscript: "",
+    activeTools: [],
+    awaitingReply: false,
+    listeningEnabled: true,
   };
 }
 
@@ -70,6 +83,12 @@ export default function Home() {
   const [activeId, setActiveId] = useState<string | null>(null);
   // "new" means the creation form is open for a brand-new session not yet in the list
   const [creating, setCreating] = useState(false);
+  const [tools, setTools] = useState<ToolInfo[]>([]);
+
+  // Tools are global (every agent shares the same registry), so fetch once.
+  useEffect(() => {
+    fetch(`${API}/tools`).then((r) => r.json()).then(setTools).catch(() => {});
+  }, []);
 
   // Per-session refs — keyed by session id
   const wsRefs = useRef<Record<string, WebSocket>>({});
@@ -78,8 +97,43 @@ export default function Home() {
   const nextPlayTimeRefs = useRef<Record<string, number>>({});
   const msgCounterRef = useRef(0);
   const pendingReasonRefs = useRef<Record<string, string>>({});
-  const pendingMsgRefs = useRef<Record<string, Record<string, Message>>>({});
+  // Tracks the message id currently being built for (session, agent) this
+  // turn — revealChunkText (see below) creates it on the first sentence and
+  // appends on subsequent ones. Cleared on "turn_start" so the next turn
+  // starts fresh.
+  const activeMsgIdRefs = useRef<Record<string, Record<string, string>>>({});
   const agentMapRefs = useRef<Record<string, Record<string, Agent>>>({});
+  // "turn_text" (latency/tool badges) can arrive before that turn's bubble
+  // exists yet — its text is revealed in sync with audio playback, which may
+  // still be a beat behind. Stashed here and applied the moment the bubble
+  // is created.
+  const pendingTurnMetaRefs = useRef<Record<string, Record<string, { latency_ms: number; tool_calls: string[] }>>>({});
+  // setTimeout ids scheduled to reveal sentence text in sync with its audio's
+  // playback start — cleared whenever playback is torn down (barge-in,
+  // interrupt, relaunch) so text doesn't pop in after the audio it belongs
+  // to has already been silenced.
+  const pendingRevealTimeoutsRefs = useRef<Record<string, ReturnType<typeof setTimeout>[]>>({});
+  // The turn_id this session should currently be playing audio for. Set on
+  // every "turn_start"; forced to a value no real turn_id can match the
+  // instant we locally decide to cancel playback (interrupt button, or
+  // "barge_in"). "audio_chunk" only enqueues if its turn_id matches this —
+  // a canceled turn's TTS task can still have chunks in flight after the
+  // *next* turn's turn_start already arrived (interrupt only waits ~2s for
+  // the old task to wind down before starting the next one), so comparing
+  // by identity is the only safe way to drop stale audio; relying on
+  // arrival order (e.g. a plain "ignore until next turn_start" boolean)
+  // breaks exactly in that race.
+  const currentTurnIdRef = useRef<Record<string, string>>({});
+
+  // Barge-in mic monitor — a separate always-on mic tap (independent of the
+  // manual push-to-talk recorder in PromptInput) that streams raw 16kHz PCM
+  // to the backend's VAD for the whole time a session is open.
+  const micMonitorRefs = useRef<Record<string, {
+    stream: MediaStream; context: AudioContext;
+    source: MediaStreamAudioSourceNode; processor: ScriptProcessorNode;
+  } | null>>({});
+  const manualRecordingRefs = useRef<Record<string, boolean>>({});  // true while PromptInput's own recorder is active
+  const listeningEnabledRef = useRef<Record<string, boolean>>({});  // gates mic_frame sending; read fresh inside onaudioprocess
 
   // ── helpers scoped to a session id ──────────────────────────────────────
 
@@ -98,29 +152,153 @@ export default function Home() {
     const ctx = audioCtxRefs.current[id];
     if (ctx) { ctx.close().catch(() => {}); audioCtxRefs.current[id] = null; }
     nextPlayTimeRefs.current[id] = 0;
+    (pendingRevealTimeoutsRefs.current[id] ?? []).forEach(clearTimeout);
+    pendingRevealTimeoutsRefs.current[id] = [];
   }, []);
 
-  const enqueueAudio = useCallback((id: string, pcmBytes: Uint8Array) => {
+  // onScheduledStart, if given, fires right as this buffer's audio actually
+  // starts playing (per the Web Audio scheduling below) rather than when
+  // this function is called — chunks are often scheduled ahead of when they
+  // audibly play, since synthesis can outrun playback.
+  const enqueueAudio = useCallback((id: string, pcmBytes: Uint8Array, onScheduledStart?: () => void) => {
     const ctx = getAudioCtx(id);
     const floats = new Float32Array(pcmBytes.buffer as ArrayBuffer, pcmBytes.byteOffset, pcmBytes.byteLength / 4);
     const buf = ctx.createBuffer(1, floats.length, 24000);
     buf.copyToChannel(floats, 0);
     const now = ctx.currentTime;
     if ((nextPlayTimeRefs.current[id] ?? 0) < now) nextPlayTimeRefs.current[id] = now;
+    const startAt = nextPlayTimeRefs.current[id];
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(ctx.destination);
-    src.start(nextPlayTimeRefs.current[id]);
+    src.start(startAt);
     nextPlayTimeRefs.current[id] += buf.duration;
+    if (onScheduledStart) {
+      const delayMs = Math.max(0, (startAt - now) * 1000);
+      const timeoutId = setTimeout(() => {
+        pendingRevealTimeoutsRefs.current[id] = (pendingRevealTimeoutsRefs.current[id] ?? []).filter((t) => t !== timeoutId);
+        onScheduledStart();
+      }, delayMs);
+      (pendingRevealTimeoutsRefs.current[id] ??= []).push(timeoutId);
+    }
   }, [getAudioCtx]);
+
+  // Reveals one sentence's text — called exactly when that sentence's audio
+  // starts playing (see enqueueAudio's onScheduledStart), not when it was
+  // generated or when its WS message arrived. Creates the bubble on the
+  // first sentence of a turn, appends on subsequent ones.
+  const revealChunkText = useCallback((sid: string, agentId: string, agentName: string, text: string) => {
+    const perSession = activeMsgIdRefs.current[sid] ?? (activeMsgIdRefs.current[sid] = {});
+    const existingId = perSession[agentId];
+
+    if (!existingId) {
+      const agent = agentMapRefs.current[sid]?.[agentId];
+      const msgId = `msg-${++msgCounterRef.current}`;
+      perSession[agentId] = msgId;
+      const reason = pendingReasonRefs.current[sid] ?? "";
+      pendingReasonRefs.current[sid] = "";
+      const meta = pendingTurnMetaRefs.current[sid]?.[agentId];
+      if (meta) delete pendingTurnMetaRefs.current[sid][agentId];
+      setSessions((prev) => prev.map((s) =>
+        s.id === sid
+          ? { ...s, activeTools: [], awaitingReply: false, messages: [...s.messages, {
+              id: msgId, agent_id: agentId, agent_name: agentName,
+              color: agent?.color ?? "#6366f1", text, latency_ms: meta?.latency_ms ?? 0,
+              routing_reason: reason, tool_calls: meta?.tool_calls ?? [],
+            }] }
+          : s
+      ));
+    } else {
+      setSessions((prev) => prev.map((s) =>
+        s.id === sid
+          ? { ...s, messages: s.messages.map((m) =>
+              m.id === existingId ? { ...m, text: `${m.text} ${text}` } : m
+            ) }
+          : s
+      ));
+    }
+  }, []);
 
   const sendInterrupt = useCallback((id: string) => {
     stopAudio(id);
+    currentTurnIdRef.current[id] = "__none__";   // no real turn_id will ever match this
     const ws = wsRefs.current[id];
     if (ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "interrupt" }));
     }
   }, [stopAudio]);
+
+  // ── manual dictation (PromptInput mic button): rolling-buffer partials ──
+
+  const startDictation = useCallback((id: string) => {
+    manualRecordingRefs.current[id] = true;   // redirect the shared mic tap here
+    sendInterrupt(id);                         // interrupt any playing audio
+    updateSession(id, { micState: "listening", liveTranscript: "" });
+    const ws = wsRefs.current[id];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "dictation_start" }));
+    }
+  }, [sendInterrupt, updateSession]);
+
+  const stopDictation = useCallback((id: string) => {
+    updateSession(id, { micState: "transcribing" });
+    const ws = wsRefs.current[id];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "dictation_stop" }));
+    }
+  }, [updateSession]);
+
+  const toggleListening = useCallback((id: string) => {
+    const next = !(listeningEnabledRef.current[id] ?? true);
+    listeningEnabledRef.current[id] = next;
+    updateSession(id, { listeningEnabled: next });
+  }, [updateSession]);
+
+  // ── barge-in mic monitor: continuous 16kHz PCM -> backend VAD ────────────
+
+  const stopMicMonitor = useCallback((id: string) => {
+    const m = micMonitorRefs.current[id];
+    if (!m) return;
+    try { m.processor.disconnect(); m.source.disconnect(); } catch { /* already torn down */ }
+    m.stream.getTracks().forEach((t) => t.stop());
+    m.context.close().catch(() => {});
+    micMonitorRefs.current[id] = null;
+  }, []);
+
+  const startMicMonitor = useCallback(async (id: string) => {
+    if (micMonitorRefs.current[id]) return;   // already running
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+      });
+      const context = new AudioContext();
+      const source = context.createMediaStreamSource(stream);
+      // ScriptProcessorNode is deprecated but needs no separate worklet module to
+      // load — the simpler, more reliable choice for a demo on a 2-day clock.
+      const processor = context.createScriptProcessor(2048, 1, 1);
+
+      processor.onaudioprocess = (e) => {
+        const ws = wsRefs.current[id];
+        if (!ws || ws.readyState !== WebSocket.OPEN) return;
+        const input = e.inputBuffer.getChannelData(0);
+        const down = downsampleTo16k(input, context.sampleRate);
+        const audio = encodeBase64Float32(down);
+        // Manual push-to-talk owns the mic right now: route the same tap into
+        // the rolling-buffer dictation path instead of the barge-in VAD path.
+        const type = manualRecordingRefs.current[id] ? "dictation_frame" : "mic_frame";
+        // "Stop listening" only gates the hands-free/barge-in path — dictation
+        // (an explicit user action) keeps working even while this is off.
+        if (type === "mic_frame" && listeningEnabledRef.current[id] === false) return;
+        ws.send(JSON.stringify({ type, audio }));
+      };
+
+      source.connect(processor);
+      processor.connect(context.destination);   // silent (we never write to outputBuffer) but keeps processing alive
+      micMonitorRefs.current[id] = { stream, context, source, processor };
+    } catch (e) {
+      console.warn("Barge-in mic monitor unavailable (mic permission denied?):", e);
+    }
+  }, []);
 
   // ── launch a session (POST /session/start + open WS) ────────────────────
 
@@ -131,14 +309,18 @@ export default function Home() {
     const existing = wsRefs.current[session.id];
     if (existing) { existing.onmessage = null; existing.close(); }
     stopAudio(session.id);
+    stopMicMonitor(session.id);
     pendingReasonRefs.current[session.id] = "";
-    pendingMsgRefs.current[session.id] = {};
+    activeMsgIdRefs.current[session.id] = {};
+    pendingTurnMetaRefs.current[session.id] = {};
+    currentTurnIdRef.current[session.id] = "__none__";
+    listeningEnabledRef.current[session.id] = true;
 
     try {
       const res = await fetch(`${API}/session/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: session.agentDefs }),
+        body: JSON.stringify({ agents: session.agentDefs, session_name: session.name }),
       });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
@@ -155,57 +337,129 @@ export default function Home() {
       const ws = new WebSocket(`ws://localhost:8000/session/${data.session_id}/stream`);
       wsRefs.current[session.id] = ws;
 
-      ws.onopen = () => updateSession(session.id, { state: "ready" });
+      ws.onopen = () => {
+        updateSession(session.id, { state: "ready" });
+        startMicMonitor(session.id);   // begin continuous barge-in listening for this session
+      };
 
       ws.onmessage = (evt) => {
         const msg = JSON.parse(evt.data);
         const sid = session.id;
 
+        // Onset-first stop: speech onset was detected mid-playback but the barge-in
+        // isn't confirmed yet. Suspend the context to silence the agent *instantly*
+        // (well before the confirmation window elapses); it either gets closed
+        // ("barge_in") or resumed ("audio_resume") shortly after.
+        if (msg.type === "audio_pause") {
+          audioCtxRefs.current[sid]?.suspend().catch(() => {});
+        }
+
+        if (msg.type === "audio_resume") {
+          audioCtxRefs.current[sid]?.resume().catch(() => {});
+        }
+
+        if (msg.type === "barge_in") {
+          console.log(`[barge-in] detected — stopping playback for session ${sid}`);
+          stopAudio(sid);   // full teardown: closes the (already-suspended) context
+          currentTurnIdRef.current[sid] = "__none__";   // stale-chunk gate (turn_id) drops any in-flight audio
+          sendingRef.current[sid] = false;
+          updateSession(sid, { activeAgentId: null, state: "thinking", awaitingReply: false });
+        }
+
+        if (msg.type === "partial_transcript") {
+          updateSession(sid, { liveTranscript: msg.text });
+        }
+
+        if (msg.type === "dictation_result") {
+          manualRecordingRefs.current[sid] = false;   // resume barge-in mic monitoring
+          updateSession(sid, { micState: "idle", liveTranscript: "" });
+          if (msg.text && msg.text.trim()) sendPrompt(sid, msg.text.trim());
+        }
+
+        if (msg.type === "user_transcript") {
+          const msgId = `msg-${++msgCounterRef.current}`;
+          setSessions((prev) => prev.map((s) =>
+            s.id === sid
+              ? { ...s, liveTranscript: "", messages: [...s.messages, {
+                  id: msgId, agent_id: "user", agent_name: "You",
+                  color: "#6b7280", text: msg.text, latency_ms: 0, routing_reason: "", isUser: true,
+                }]}
+              : s
+          ));
+        }
+
         if (msg.type === "routing") {
           pendingReasonRefs.current[sid] = msg.reason;
-          updateSession(sid, { state: "thinking" });
+          updateSession(sid, { state: "thinking", activeTools: [], awaitingReply: true });
         }
 
         if (msg.type === "turn_start") {
+          if (activeMsgIdRefs.current[sid]) delete activeMsgIdRefs.current[sid][msg.agent_id];
+          if (pendingTurnMetaRefs.current[sid]) delete pendingTurnMetaRefs.current[sid][msg.agent_id];
+          currentTurnIdRef.current[sid] = msg.turn_id;   // only this turn's audio_chunk will be accepted now
           updateSession(sid, { activeAgentId: msg.agent_id, state: "speaking" });
         }
 
+        if (msg.type === "tool_call") {
+          setSessions((prev) => prev.map((s) =>
+            s.id === sid ? { ...s, activeTools: [...s.activeTools, msg.tool_name] } : s
+          ));
+        }
+
         if (msg.type === "turn_text") {
-          const agent = agentMapRefs.current[sid]?.[msg.agent_id];
-          const msgId = `msg-${++msgCounterRef.current}`;
-          const reason = pendingReasonRefs.current[sid] ?? "";
-          pendingReasonRefs.current[sid] = "";
-          if (!pendingMsgRefs.current[sid]) pendingMsgRefs.current[sid] = {};
-          pendingMsgRefs.current[sid][msg.agent_id] = {
-            id: msgId,
-            agent_id: msg.agent_id,
-            agent_name: msg.agent_name,
-            color: agent?.color ?? "#6366f1",
-            text: msg.text,
-            latency_ms: msg.latency_ms,
-            routing_reason: reason,
-          };
+          // Latency/tool badges for the turn — text display itself is driven
+          // by "audio_chunk" (revealed in sync with playback), so this never
+          // touches .text. If the bubble doesn't exist yet (audio for the
+          // first sentence hasn't started), stash the metadata for
+          // revealChunkText to pick up once it does.
+          const existingId = activeMsgIdRefs.current[sid]?.[msg.agent_id];
+          if (existingId) {
+            setSessions((prev) => prev.map((s) =>
+              s.id === sid
+                ? { ...s, messages: s.messages.map((m) =>
+                    m.id === existingId
+                      ? { ...m, latency_ms: msg.latency_ms, tool_calls: msg.tool_calls ?? [] }
+                      : m
+                  ) }
+                : s
+            ));
+          } else {
+            const bucket = pendingTurnMetaRefs.current[sid] ?? (pendingTurnMetaRefs.current[sid] = {});
+            bucket[msg.agent_id] = { latency_ms: msg.latency_ms, tool_calls: msg.tool_calls ?? [] };
+          }
         }
 
         if (msg.type === "audio_chunk") {
-          const buffered = pendingMsgRefs.current[sid]?.[msg.agent_id];
-          // Flush buffered text message and update TTFA metrics on first chunk
-          if (buffered) {
-            setSessions((prev) => prev.map((s) => {
-              if (s.id !== sid) return s;
-              const agents = msg.ttfa_ms > 0
-                ? s.agents.map((a) => a.agent_id === msg.agent_id
+          if (msg.turn_id !== currentTurnIdRef.current[sid]) {
+            // Belongs to a turn that isn't the one we're currently supposed
+            // to be playing — either we already canceled it locally
+            // (interrupt/barge-in), or it's a stale chunk from a turn the
+            // *next* one has already superseded. The server can have chunks
+            // like this in flight regardless of arrival order (interrupt only
+            // waits ~2s for the old TTS task to wind down before starting the
+            // next turn), so identity, not order, is what's checked here.
+            // Drop silently rather than let enqueueAudio lazily recreate the
+            // AudioContext and play a turn that's supposed to be dead.
+            return;
+          }
+          if (msg.ttfa_ms > 0) {
+            setSessions((prev) => prev.map((s) =>
+              s.id === sid
+                ? { ...s, agents: s.agents.map((a) => a.agent_id === msg.agent_id
                     ? { ...a, ttfa_ms: msg.ttfa_ms, model_load_ms: msg.model_load_ms ?? 0 }
-                    : a)
-                : s.agents;
-              return { ...s, messages: [...s.messages, buffered], agents };
-            }));
-            delete pendingMsgRefs.current[sid][msg.agent_id];
+                    : a) }
+                : s
+            ));
           }
           const raw = atob(msg.audio);
           const bytes = new Uint8Array(raw.length);
           for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-          enqueueAudio(sid, bytes);
+          // "text" is only set on the first audio piece of a new sentence —
+          // reveal it right as that piece's scheduled playback begins.
+          const chunkText = msg.text as string;
+          enqueueAudio(sid, bytes, chunkText
+            ? () => revealChunkText(sid, msg.agent_id, msg.agent_name, chunkText)
+            : undefined);
         }
 
         if (msg.type === "audio_end") {
@@ -215,26 +469,29 @@ export default function Home() {
 
         if (msg.type === "interrupted") {
           sendingRef.current[sid] = false;
-          updateSession(sid, { activeAgentId: null, state: "ready" });
+          updateSession(sid, { activeAgentId: null, state: "ready", activeTools: [], awaitingReply: false });
         }
 
         if (msg.type === "no_match") {
           sendingRef.current[sid] = false;
-          updateSession(sid, { state: "ready" });
+          updateSession(sid, { state: "ready", activeTools: [], awaitingReply: false });
         }
 
         if (msg.type === "error") {
           sendingRef.current[sid] = false;
-          updateSession(sid, { error: msg.message, state: "error" });
+          updateSession(sid, { error: msg.message, state: "error", awaitingReply: false });
         }
       };
 
       ws.onerror = () => {
+        stopMicMonitor(session.id);
         updateSession(session.id, {
           error: "WebSocket connection failed. Is the server running?",
           state: "error",
         });
       };
+
+      ws.onclose = () => stopMicMonitor(session.id);
 
     } catch (e: unknown) {
       updateSession(session.id, {
@@ -242,14 +499,12 @@ export default function Home() {
         state: "error",
       });
     }
-  }, [updateSession, stopAudio, enqueueAudio]);
+  }, [updateSession, stopAudio, enqueueAudio, startMicMonitor, stopMicMonitor]);
 
   // ── creation flow ────────────────────────────────────────────────────────
 
-  const handleCreate = useCallback(async (agentDefs: string) => {
-    // derive a short name from the first line of the definition
-    const firstLine = agentDefs.split("\n")[0].slice(0, 32) || "Session";
-    const session = makeSession(firstLine, agentDefs);
+  const handleCreate = useCallback(async (sessionName: string, agentDefs: AgentDef[]) => {
+    const session = makeSession(sessionName || agentDefs[0]?.name || "Session", agentDefs);
     setSessions((prev) => [...prev, session]);
     setActiveId(session.id);
     setCreating(false);
@@ -293,7 +548,7 @@ export default function Home() {
     const msgId = `msg-${++msgCounterRef.current}`;
     setSessions((prev) => prev.map((s) =>
       s.id === sessionId
-        ? { ...s, state: "thinking", messages: [...s.messages, {
+        ? { ...s, state: "thinking", error: "", activeTools: [], awaitingReply: true, messages: [...s.messages, {
             id: msgId, agent_id: "user", agent_name: "You",
             color: "#6b7280", text, latency_ms: 0, routing_reason: "", isUser: true,
           }]}
@@ -332,7 +587,11 @@ export default function Home() {
               </h1>
             )}
           </div>
-          {active && <StatusBar state={active.state} />}
+          {/* Only connection-level states here — "thinking"/"speaking" activity
+              shows inline in the message feed, right where the reply lands. */}
+          {active && !["thinking", "speaking"].includes(active.state) && (
+            <StatusBar state={active.state} />
+          )}
         </header>
 
         {/* Body */}
@@ -342,7 +601,7 @@ export default function Home() {
               <p className="text-xs font-medium text-gray-500 uppercase tracking-wider mb-3">
                 Define your agents
               </p>
-              <SessionInput onSubmit={handleCreate} disabled={false} />
+              <SessionInput onSubmit={handleCreate} disabled={creating && sessions.some(s => s.state === "starting")} />
             </div>
           </div>
         )}
@@ -369,16 +628,19 @@ export default function Home() {
           <>
             {/* Agent cards */}
             {active.agents.length > 0 && (
-              <div className="shrink-0 px-6 py-4 border-b border-gray-800 flex flex-wrap gap-3">
-                {active.agents.map((a) => (
-                  <AgentCard
-                    key={a.agent_id}
-                    agent={a}
-                    isActive={active.activeAgentId === a.agent_id}
-                    onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
-                    onModelChange={(agentId, modelId) => changeModel(active.id, agentId, modelId)}
-                  />
-                ))}
+              <div className="shrink-0 px-6 py-4 border-b border-gray-800 flex flex-col gap-3">
+                <div className="flex flex-wrap gap-3">
+                  {active.agents.map((a) => (
+                    <AgentCard
+                      key={a.agent_id}
+                      agent={a}
+                      isActive={active.activeAgentId === a.agent_id}
+                      onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
+                      onModelChange={(agentId, modelId) => changeModel(active.id, agentId, modelId)}
+                    />
+                  ))}
+                </div>
+                <ToolsBar tools={tools} />
               </div>
             )}
 
@@ -394,7 +656,15 @@ export default function Home() {
 
             {/* Messages */}
             <div className="flex-1 overflow-hidden">
-              <MessageFeed messages={active.messages} />
+              <MessageFeed
+                messages={active.messages}
+                pendingAgent={
+                  active.awaitingReply
+                    ? active.agents.find((a) => a.agent_id === active.activeAgentId) ?? null
+                    : null
+                }
+                activeTools={active.activeTools}
+              />
             </div>
 
             {/* Prompt */}
@@ -402,7 +672,12 @@ export default function Home() {
               <div className="shrink-0 border-t border-gray-800 px-6 py-4">
                 <PromptInput
                   onSubmit={(text) => sendPrompt(active.id, text)}
-                  onInterrupt={() => sendInterrupt(active.id)}
+                  micState={active.micState}
+                  liveTranscript={active.liveTranscript}
+                  onStartDictation={() => startDictation(active.id)}
+                  onStopDictation={() => stopDictation(active.id)}
+                  listeningEnabled={active.listeningEnabled}
+                  onToggleListening={() => toggleListening(active.id)}
                   disabled={!isReady}
                 />
               </div>
@@ -412,6 +687,31 @@ export default function Home() {
       </div>
     </div>
   );
+}
+
+function downsampleTo16k(input: Float32Array, inputRate: number, targetRate = 16000): Float32Array {
+  if (inputRate === targetRate) return input;
+  const ratio = inputRate / targetRate;
+  const outLength = Math.floor(input.length / ratio);
+  const out = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcIdx = i * ratio;
+    const i0 = Math.floor(srcIdx);
+    const i1 = Math.min(i0 + 1, input.length - 1);
+    const frac = srcIdx - i0;
+    out[i] = input[i0] * (1 - frac) + input[i1] * frac;
+  }
+  return out;
+}
+
+function encodeBase64Float32(data: Float32Array): string {
+  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 function AgentIcon() {

@@ -2,5 +2,7 @@
 __pycache__/
 results/
 .env
+.venv
 .claude
 .DS_Store
+voice_agent/piper_models/

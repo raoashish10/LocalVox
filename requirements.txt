@@ -8,14 +8,29 @@ numpy>=1.26.0
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 websockets>=13.0
+python-multipart>=0.0.9   # required by FastAPI's UploadFile (/transcribe)
 
 # Voice agent
 cartesia>=1.0.0
 anthropic>=0.40.0
 langgraph>=0.5.0
 langchain-core>=0.3.0
+ddgs>=9.0.0   # PyPI renamed "duckduckgo-search" to this; the old name is a broken/deprecated shim
 sounddevice>=0.5.0
 soundfile>=0.12.0
+faster-whisper>=1.0.0   # STT fallback backend (STT_BACKEND=whisper)
+parakeet-mlx>=0.5.0     # default STT backend on Apple Silicon (NVIDIA Parakeet TDT via MLX/Metal)
+rapidfuzz>=3.0.0        # post-ASR vocab correction for Parakeet (no hotwords support)
+kokoro>=0.9.0
+piper-tts>=1.4.0
+librosa>=0.10.0
+
+# Barge-in VAD (Feature 2)
+silero-vad>=6.0.0
+onnxruntime>=1.18.0
+
+# Speaker verification — per-session voice lock for the hands-free mic
+resemblyzer>=0.1.4
 
 # Benchmark & dev
 accelerate>=1.0.0

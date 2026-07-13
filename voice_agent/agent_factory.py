@@ -20,7 +20,7 @@ _KOKORO_VOICE_POOL = [
 ]
 
 # Default model pool — rotate across agents so demo shows variety
-_MODEL_POOL = ["kokoro", "piper", "styletts2"]
+_MODEL_POOL = ["kokoro", "piper"]
 
 AGENT_COLORS = ["#6366f1", "#f59e0b", "#10b981", "#ef4444", "#8b5cf6", "#ec4899"]
 

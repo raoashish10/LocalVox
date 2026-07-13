@@ -13,19 +13,15 @@ export const MODEL_VOICES: Record<string, { id: string; label: string }[]> = {
     { id: "am_liam",    label: "Liam" },
   ],
   piper: [
+    { id: "en_US-ryan-high",     label: "Ryan (US)" },
     { id: "en_US-lessac-medium", label: "Lessac (US)" },
     { id: "en_GB-alan-medium",   label: "Alan (GB)" },
-    { id: "en_US-ryan-high",     label: "Ryan (US)" },
-  ],
-  styletts2: [
-    { id: "default", label: "Default" },
   ],
 };
 
 export const MODEL_META: Record<string, { label: string; size_mb: number }> = {
   kokoro:    { label: "Kokoro 82M",  size_mb: 82 },
   piper:     { label: "Piper ONNX",  size_mb: 55 },
-  styletts2: { label: "StyleTTS2",   size_mb: 300 },
 };
 
 const ALL_MODELS = Object.entries(MODEL_META).map(([id, m]) => ({ id, ...m }));
