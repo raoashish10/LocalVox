@@ -226,8 +226,17 @@ _BACKEND_COOLDOWN_SEC = 30.0
 _parakeet_cooldown_until = 0.0
 _deepgram_cooldown_until = 0.0
 
-def _stt_use_parakeet() -> bool:
-    return STT_BACKEND == "parakeet" and time.monotonic() >= _parakeet_cooldown_until
+def _stt_backend_available(backend: str) -> bool:
+    """Whether a backend is actually usable right now — surfaced via GET
+    /stt_backends so the UI never offers an option that would just silently
+    fall back (the same class of bug the stale hardcoded TTS model list had)."""
+    if backend == "whisper":
+        return True   # always installed; the universal fallback
+    if backend == "parakeet":
+        return _parakeet_cooldown_until != float("inf")   # False only after a proven warmup failure
+    if backend == "deepgram":
+        return bool(os.environ.get("DEEPGRAM_API_KEY", ""))
+    return False
 
 WHISPER_MODEL = "small.en"          # NOTE: switched off distil-small.en specifically to enable
                                      # the per-session vocabulary bias (see build_vocab_bias /
@@ -646,26 +655,31 @@ def _transcribe_parakeet(audio: np.ndarray, hotwords: str = "") -> str:
     return _apply_vocab_correction(text, terms)
 
 
-def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "") -> str:
+def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "", backend: str = "") -> str:
     """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in mic
-    stream. Dispatches to the active STT backend (see STT_BACKEND): Whisper by
-    default, or Parakeet / Deepgram. ``hotwords`` is the per-session vocab bias
-    (see build_vocab_bias) — fed to Whisper's ``hotwords`` and Deepgram's keyword
-    boosting (decode-time biasing), or applied as a post-ASR fuzzy correction
-    under Parakeet. Any cloud/backend failure falls back to local Whisper. All
-    backends reject likely hallucinations before returning."""
+    stream. Dispatches to ``backend`` (whisper/parakeet/deepgram) — defaults to
+    the process-wide STT_BACKEND when not given (e.g. the /transcribe REST
+    endpoint, which has no per-session backend to read). Every WS call site
+    passes session.stt_backend instead, so each session can pick its own
+    backend independently and change it live (see "set_stt_backend").
+    ``hotwords`` is the per-session vocab bias (see build_vocab_bias) — fed to
+    Whisper's ``hotwords`` and Deepgram's keyword boosting (decode-time
+    biasing), or applied as a post-ASR fuzzy correction under Parakeet. Any
+    cloud/backend failure falls back to local Whisper. All backends reject
+    likely hallucinations before returning."""
     global _deepgram_cooldown_until, _parakeet_cooldown_until
+    backend = (backend or STT_BACKEND).strip().lower()
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
     if len(audio) < VAD_SAMPLE_RATE * 0.2:
         return ""   # too short to be a real utterance
-    if STT_BACKEND == "deepgram" and time.monotonic() >= _deepgram_cooldown_until:
+    if backend == "deepgram" and time.monotonic() >= _deepgram_cooldown_until:
         try:
             return _transcribe_deepgram(audio, hotwords)
         except Exception as e:
             _deepgram_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
             log.warning(f"[deepgram] call failed ({e}); using Whisper for this utterance, "
                         f"retrying Deepgram in {_BACKEND_COOLDOWN_SEC:.0f}s")
-    if _stt_use_parakeet():
+    if backend == "parakeet" and time.monotonic() >= _parakeet_cooldown_until:
         try:
             return _transcribe_parakeet(audio, hotwords)
         except Exception as e:
@@ -792,11 +806,16 @@ class StartRequest(BaseModel):
     # recognizer should be biased toward (comma/newline separated). Augments the
     # auto-extraction from personas, and seeds Exa enrichment. "" = auto only.
     vocab: str = ""
+    # Optional per-session STT backend override ("whisper"/"parakeet"/"deepgram").
+    # "" = use the process-wide STT_BACKEND default (see GET /stt_backends for
+    # what's actually available). Also changeable live via "set_stt_backend".
+    stt_backend: str = ""
 
 
 class StartResponse(BaseModel):
     session_id: str
     agents: list[dict]
+    stt_backend: str
 
 
 @app.get("/models")
@@ -810,6 +829,23 @@ async def list_models():
             "voices":      meta.voices,
         }
         for meta in MODEL_META.values()
+    ]
+
+
+@app.get("/stt_backends")
+async def list_stt_backends():
+    """Which STT backends exist AND are actually usable right now (a real
+    dependency/API-key check, not a hardcoded list — the earlier TTS model
+    dropdown went stale for exactly this reason: a frontend copy that never
+    matched what the backend could actually do)."""
+    options = [
+        ("whisper",  "Whisper (local)",       "faster-whisper small.en — decode-time vocab biasing via hotwords"),
+        ("parakeet", "Parakeet (local, MLX)", "NVIDIA Parakeet TDT — 3-4x faster, hallucination-resistant, no hotwords biasing"),
+        ("deepgram", "Deepgram (cloud)",      "Cloud ASR with native keyword boosting. Needs DEEPGRAM_API_KEY."),
+    ]
+    return [
+        {"id": bid, "label": label, "description": desc, "available": _stt_backend_available(bid)}
+        for bid, label, desc in options
     ]
 
 
@@ -859,6 +895,12 @@ async def start_session(req: StartRequest):
     session_id = str(uuid.uuid4())[:8]
     session = MultiAgentSession(agents=agents)
 
+    # "" -> the process-wide default; an explicit choice ("parakeet"/"deepgram")
+    # is honored as-is even if not currently available — _transcribe_pcm_f32's
+    # own cooldown/fallback handles that gracefully per-utterance rather than
+    # rejecting the choice here.
+    session.stt_backend = (req.stt_backend or STT_BACKEND).strip().lower()
+
     # Resolve the ASR vocab bias ONCE here (network-bound: Exa + LLM), off the
     # event loop. Keep the user's typed terms and the Exa-discovered terms SPLIT
     # so a later live edit (set_vocab) can replace the user's part while keeping
@@ -871,10 +913,11 @@ async def start_session(req: StartRequest):
     session.vocab_bias = build_vocab_bias(agents, extra_terms=session.user_vocab + session.exa_vocab)
 
     _sessions[session_id] = session
-    log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}")
+    log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}, stt_backend={session.stt_backend!r}")
     if session.vocab_bias:
         log.info(f"[session {session_id}] ASR vocab bias: {session.vocab_bias!r}")
-    return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents])
+    return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents],
+                          stt_backend=session.stt_backend)
 
 
 @app.websocket("/session/{session_id}/stream")
@@ -1209,7 +1252,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                         nonlocal barge_in_partial_inflight
                         try:
                             text = await asyncio.wait_for(
-                                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias),
+                                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias, session.stt_backend),
                                 timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
                             )
                             if text.strip():
@@ -1298,7 +1341,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
         try:
             transcript = await asyncio.wait_for(
-                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias),
+                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend),
                 timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
             )
         except asyncio.TimeoutError:
@@ -1352,7 +1395,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         dictation_active = False
         pcm = bytes(dictation_buffer)
         dictation_buffer = bytearray()
-        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias)
+        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend)
         log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
         await _safe_send({"type": "dictation_result", "text": text})
 
@@ -1386,7 +1429,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         async def _run_partial():
             nonlocal dictation_partial_inflight
             try:
-                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias)
+                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias, session.stt_backend)
                 if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
                     await websocket.send_json({"type": "partial_transcript", "text": text})
             except Exception as e:
@@ -1435,6 +1478,14 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 )
                 log.info(f"[session {session_id}] vocab updated live: {session.vocab_bias!r}")
                 await websocket.send_json({"type": "vocab_updated", "vocab_bias": session.vocab_bias})
+            elif msg_type == "set_stt_backend":
+                # Live STT backend switch — session.stt_backend is read fresh on
+                # every _transcribe_pcm_f32 call, so this takes effect starting
+                # with the very next utterance. No restart, no other session
+                # affected (each session picks its own backend independently).
+                session.stt_backend = data.get("backend", session.stt_backend).strip().lower()
+                log.info(f"[session {session_id}] STT backend changed to {session.stt_backend!r}")
+                await websocket.send_json({"type": "stt_backend_updated", "backend": session.stt_backend})
             elif msg_type == "interrupt":
                 session.interrupt()
     except WebSocketDisconnect:

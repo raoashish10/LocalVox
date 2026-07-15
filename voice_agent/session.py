@@ -75,6 +75,13 @@ class MultiAgentSession:
         self.vocab_bias = ""      # active ASR vocab-bias string; read live per transcription
         self.user_vocab: list[str] = []   # the user's typed keywords (editable live via set_vocab)
         self.exa_vocab: list[str] = []    # Exa-discovered terms from session start, preserved across edits
+        # "" = use the process-wide STT_BACKEND default (see server.py's
+        # _transcribe_pcm_f32, which falls back to it when this is empty).
+        # server.py's start_session resolves this to the real default value right
+        # after construction, so it's never actually left empty in practice —
+        # kept "" here (rather than importing server.STT_BACKEND) purely to avoid
+        # a circular import, since server.py already imports this module.
+        self.stt_backend = ""
 
     def interrupt(self):
         self._stop_event.set()
