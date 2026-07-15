@@ -6,3 +6,4 @@ results/
 .claude
 .DS_Store
 voice_agent/piper_models/
+voice_agent/sherpa_models/

@@ -191,39 +191,37 @@ _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whispe
 BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
 
 # ── STT backend selection ────────────────────────────────────────────────────
-# "whisper" (default): faster-whisper small.en. Slower than Parakeet (~1.2s for a
-# 0.5s clip, ~2.6s for a 5s utterance on this M2, CPU) and more prone to short-
-# clip hallucinations (guarded by the avg_logprob/no_speech gate + denylist), BUT
-# it biases the DECODER toward the session vocab via `hotwords` — so distinctive
-# terms like "Glidewell"/"BruxZir" are produced correctly at the source. Parakeet
-# has no decode-time biasing; its post-ASR fuzzy correction (see
-# _apply_vocab_correction) can only repair *near*-misses, not badly-garbled core
-# terms ("Glidewell"→"Clientville"), so Whisper is the default while vocab
-# accuracy matters most.
-# "parakeet": NVIDIA Parakeet TDT 0.6B v2 via parakeet-mlx (Apple GPU/MLX/Metal).
-# 3–4× faster and hallucination-resistant (a transducer — emits nothing on
-# silence), but no hotwords biasing. Set STT_BACKEND=parakeet to use it.
+# "whisper" (default): faster-whisper small.en. Slower (~1.2s for a 0.5s clip,
+# ~2.6s for a 5s utterance on this M2, CPU) and more prone to short-clip
+# hallucinations (guarded by the avg_logprob/no_speech gate + denylist), BUT it
+# biases the DECODER toward the session vocab via `hotwords` — so distinctive
+# terms like "Glidewell"/"BruxZir" are produced correctly at the source. Its
+# output is truecased + punctuated.
+# "zipformer": sherpa-onnx GigaSpeech zipformer transducer (see sherpa_stt.py).
+# The fast local backend — measured ~40ms/utterance (int8, ONNX/CPU),
+# hallucination-resistant like a transducer, AND supports decode-time keyword
+# biasing via hotwords (this is what Parakeet, which it replaces, could not do:
+# Parakeet went 0/3 on live "BruxZir" attempts because it had no biasing). Its
+# output is ALL-CAPS/no-punctuation, so _transcribe_zipformer re-cases it.
 # "deepgram": Deepgram Nova (cloud) — a pluggable industry-standard backend for
 # benchmarking local vs. cloud. Streams to Deepgram's API with the session vocab
-# as native keyword boosting (decode-time biasing, like Whisper's hotwords but at
-# cloud latency). Needs DEEPGRAM_API_KEY; falls back to Whisper if unavailable.
+# as native keyword boosting. Needs DEEPGRAM_API_KEY; falls back to Whisper.
 STT_BACKEND = os.getenv("STT_BACKEND", "whisper").strip().lower()
-PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
 DEEPGRAM_MODEL = "nova-2"
 
 # On a failure we fall back to Whisper for that ONE utterance and cool down for
 # _BACKEND_COOLDOWN_SEC before retrying the real backend — NOT a permanent
-# disable. Deepgram/Parakeet failures are usually transient (a network blip, a
-# one-off bad response, a momentary GPU hiccup); a single such failure
-# permanently pinning the session to Whisper for its entire remaining lifetime
-# (with only one easy-to-miss log line as evidence) was a real bug — a session
-# could silently never use the intended cloud/fast backend again after minute
-# one. A cooldown self-heals automatically on the next utterance once it's
-# passed, while still avoiding hammering a backend that's genuinely down (e.g.
-# during an outage, each retry would otherwise cost up to Deepgram's 15s
-# timeout on every single barge-in).
+# disable. zipformer/Deepgram failures are usually transient (a network blip, a
+# one-off bad response); a single such failure permanently pinning the session
+# to Whisper for its entire remaining lifetime (with only one easy-to-miss log
+# line as evidence) was a real bug — a session could silently never use the
+# intended backend again after minute one. A cooldown self-heals on the next
+# utterance once it's passed, while still avoiding hammering a backend that's
+# genuinely down (during an outage, each retry would otherwise cost up to
+# Deepgram's 15s timeout on every single barge-in). A load-time failure (missing
+# dep / failed model download) sets the cooldown to +inf — that won't self-heal.
 _BACKEND_COOLDOWN_SEC = 30.0
-_parakeet_cooldown_until = 0.0
+_zipformer_cooldown_until = 0.0
 _deepgram_cooldown_until = 0.0
 
 def _stt_backend_available(backend: str) -> bool:
@@ -232,8 +230,8 @@ def _stt_backend_available(backend: str) -> bool:
     fall back (the same class of bug the stale hardcoded TTS model list had)."""
     if backend == "whisper":
         return True   # always installed; the universal fallback
-    if backend == "parakeet":
-        return _parakeet_cooldown_until != float("inf")   # False only after a proven warmup failure
+    if backend == "zipformer":
+        return _zipformer_cooldown_until != float("inf")   # False only after a proven load failure
     if backend == "deepgram":
         return bool(os.environ.get("DEEPGRAM_API_KEY", ""))
     return False
@@ -269,24 +267,6 @@ def _get_whisper():
     return _whisper
 
 
-_parakeet = None
-_parakeet_lock = threading.Lock()
-
-def _get_parakeet():
-    # MUST be called on the _whisper_executor thread (see _warm_parakeet): MLX
-    # state is thread-local, so the model has to be loaded and used on one thread.
-    global _parakeet
-    if _parakeet is None:
-        with _parakeet_lock:
-            if _parakeet is None:
-                from parakeet_mlx import from_pretrained
-                log.info(f"Loading Parakeet {PARAKEET_MODEL}…")
-                t0 = time.perf_counter()
-                _parakeet = from_pretrained(PARAKEET_MODEL)   # bf16, ~1.2GB resident
-                log.info(f"Parakeet loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
-    return _parakeet
-
-
 def _warm_models():
     """Load all TTS models + Whisper in background threads so they're ready on first request."""
     def _load_tts(model_id: str):
@@ -298,36 +278,32 @@ def _warm_models():
         except Exception as e:
             log.warning(f"[warmup] {model_id} failed: {e}")
 
-    def _warm_parakeet():
-        # Runs ON the STT executor thread — this is load-bearing, not incidental.
-        # MLX device/stream state is thread-local, so the model MUST be loaded on
-        # the same single thread every transcription later runs on, or inference
-        # dies with "There is no Stream(cpu, N) in current thread." _whisper_executor
-        # is a 1-worker pool (one persistent thread) that all four transcribe call
-        # sites already use, so loading here pins model + inference to one thread.
-        # The first inference also pays MLX kernel compilation (~10s cold vs ~0.4s
-        # warm), so warm with a real transcribe, not just a weight load.
-        import mlx.core as mx
-        model = _get_parakeet()
-        with model.transcribe_stream(context_size=(256, 256)) as s:
-            s.add_audio(mx.array(np.zeros(VAD_SAMPLE_RATE, dtype=np.float32)))
-            _ = s.result
+    def _warm_zipformer():
+        # Load the recognizer (downloading the model on first ever use) + one real
+        # decode. onnxruntime is thread-safe, so no thread-pinning like the old MLX
+        # Parakeet path needed — but we still run it on the STT executor to keep
+        # first-use latency off the event loop.
+        import sherpa_stt
+        sherpa_stt.transcribe(np.zeros(VAD_SAMPLE_RATE, dtype=np.float32))
 
     def _load_stt():
-        if STT_BACKEND == "parakeet":
+        # Only warms the process-default backend. zipformer's model auto-downloads
+        # (~296MB) on first use, so warming a non-default backend at every startup
+        # would be wasteful — a session that switches to it pays the one-time
+        # download on its first utterance instead (then it's cached on disk).
+        if STT_BACKEND == "zipformer":
             try:
-                _whisper_executor.submit(_warm_parakeet).result()
-                log.info("[warmup] parakeet ready")
+                _whisper_executor.submit(_warm_zipformer).result()
+                log.info("[warmup] zipformer ready")
                 return
             except Exception as e:
-                # Unlike a per-utterance transcribe failure (see _transcribe_pcm_f32,
-                # which uses a short retry cooldown), a WARMUP failure means the
-                # model/dependency itself is broken (missing mlx/parakeet-mlx,
-                # failed weight download) — that won't self-heal by retrying in
-                # 30s, so disable for the rest of this process's lifetime.
-                global _parakeet_cooldown_until
-                _parakeet_cooldown_until = float("inf")
-                log.warning(f"[warmup] parakeet failed ({e}); falling back to Whisper")
+                # A WARMUP failure means the model/dep itself is broken (missing
+                # sherpa-onnx, failed download) — won't self-heal by retrying in
+                # 30s, so disable for this process's lifetime (see the cooldown
+                # comment above).
+                global _zipformer_cooldown_until
+                _zipformer_cooldown_until = float("inf")
+                log.warning(f"[warmup] zipformer failed ({e}); falling back to Whisper")
         try:
             _get_whisper()
             log.info("[warmup] whisper ready")
@@ -613,61 +589,68 @@ def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB
     return " ".join(words)
 
 
-# Parakeet confidence gate. It emits nothing on silence, so the empty-token case
-# below is the common reject; these thresholds are a secondary guard against
-# low-confidence garble (e.g. a clipped onset). Placeholders — recalibrate by
-# replaying saved barge-in clips that previously produced hallucinations.
-_PARAKEET_MEAN_CONF_FLOOR = 0.55
-_PARAKEET_SHORT_TOKEN_MAX = 3     # "short utterance" = ≤ this many tokens
-_PARAKEET_SHORT_MIN_CONF = 0.35   # a short clip needs at least this on its weakest token
-_PARAKEET_DENYLIST_CONF_CEIL = 0.75
+# The GigaSpeech zipformer occasionally emits a single filler token on pure
+# silence/noise (measured: "AND"/"UM" on a zeros/near-zeros buffer) — a transducer
+# is hallucination-resistant but not immune. VAD already gates most silence
+# upstream; this catches the rest. A whole-transcript that IS just one of these
+# is rejected (a real utterance is never only "um"). Merged with the shared
+# hallucination denylist used by the Whisper path.
+_ZIPFORMER_FILLERS = {"um", "uh", "hmm", "mm", "and", "the", "a", "i", "oh"}
+# Energy floor for the zipformer path specifically. Hotword boosting is strong
+# enough to HALLUCINATE a boosted term on a near-silent buffer (measured: pure
+# zeros decoded to "Education" because "EDUCATION COURSES" was a hotword). VAD
+# gates most silence upstream, but this is a cheap belt-and-suspenders: real
+# speech is RMS ~0.1, silence/quiet-noise ~0–0.003, and VAD would never fire
+# below this floor, so it can't reject genuine (VAD-confirmed) speech.
+_ZIPFORMER_MIN_RMS = 0.005
 
 
-def _transcribe_parakeet(audio: np.ndarray, hotwords: str = "") -> str:
-    """Transcribe with Parakeet TDT (MLX). Rejects likely garble via per-token
-    confidence rather than Whisper's no_speech/logprob/compression signals, then
-    applies the vocab bias as a post-ASR fuzzy correction (no hotwords support)."""
-    import mlx.core as mx
-    model = _get_parakeet()
-    with model.transcribe_stream(context_size=(256, 256)) as s:
-        s.add_audio(mx.array(audio))
-        result = s.result
+def _truecase_zipformer(text: str, terms: list[str]) -> str:
+    """The GigaSpeech model outputs ALL-CAPS, no punctuation. Re-case it: lower,
+    restore proper-noun casing for vocab terms via _apply_vocab_correction
+    ("BRUXZIR"→"bruxzir"→"BruxZir"), fix the pronoun "I"/its contractions, and
+    capitalize the first letter. (No punctuation is added — the LLM router/rewrite
+    handle unpunctuated text fine; a punctuation model could be layered on later.)"""
+    text = text.lower()
+    text = _apply_vocab_correction(text, terms)
+    text = re.sub(r"\bi\b", "I", text)
+    text = re.sub(r"\bi'([a-z])", r"I'\1", text)
+    return text[0].upper() + text[1:] if text else text
 
-    tokens = [tk for sent in result.sentences for tk in sent.tokens]
-    if not tokens:
-        return ""   # transducer emits nothing on silence/noise — the common reject
-    text = result.text.strip()
-    confs = [tk.confidence for tk in tokens]
-    mean_conf = sum(confs) / len(confs)
-    min_conf = min(confs)
 
-    if mean_conf < _PARAKEET_MEAN_CONF_FLOOR:
-        log.info(f"[parakeet] rejected (mean_conf={mean_conf:.2f}): {text!r}")
-        return ""
-    if len(tokens) <= _PARAKEET_SHORT_TOKEN_MAX and min_conf < _PARAKEET_SHORT_MIN_CONF:
-        log.info(f"[parakeet] rejected (short, min_conf={min_conf:.2f}): {text!r}")
-        return ""
-    if text.lower().strip(" .!?") in _HALLUCINATION_DENYLIST and mean_conf < _PARAKEET_DENYLIST_CONF_CEIL:
-        log.info(f"[parakeet] rejected (denylist, mean_conf={mean_conf:.2f}): {text!r}")
-        return ""
-
+def _transcribe_zipformer(audio: np.ndarray, hotwords: str = "") -> str:
+    """sherpa-onnx zipformer transducer (see sherpa_stt.py). Boosts the session
+    vocab at decode time via hotwords (UPPERCASED to match the model's uppercase
+    vocabulary), then re-cases the ALL-CAPS output and rejects single filler
+    tokens. Raises on any failure so the dispatcher can fall back to Whisper."""
+    import sherpa_stt
+    if float(np.sqrt(np.mean(audio ** 2))) < _ZIPFORMER_MIN_RMS:
+        return ""   # near-silent — the hotword boost would hallucinate a term
     terms = [t for t in hotwords.split(", ") if t] if hotwords else []
-    return _apply_vocab_correction(text, terms)
+    # Hotwords must be uppercase; skip short/generic terms for the same reason the
+    # post-hoc corrector and Deepgram boosting do (they hijack unrelated audio).
+    hw = "\n".join(t.upper() for t in terms if len(t) >= _VOCAB_MIN_TERM_LEN)
+    raw = sherpa_stt.transcribe(audio, hw)   # UPPERCASE, no punctuation
+    if not raw:
+        return ""
+    if raw.lower().strip(" .!?") in (_HALLUCINATION_DENYLIST | _ZIPFORMER_FILLERS):
+        log.info(f"[zipformer] rejected (filler): {raw!r}")
+        return ""
+    return _truecase_zipformer(raw, terms)
 
 
 def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "", backend: str = "") -> str:
     """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in mic
-    stream. Dispatches to ``backend`` (whisper/parakeet/deepgram) — defaults to
+    stream. Dispatches to ``backend`` (whisper/zipformer/deepgram) — defaults to
     the process-wide STT_BACKEND when not given (e.g. the /transcribe REST
     endpoint, which has no per-session backend to read). Every WS call site
     passes session.stt_backend instead, so each session can pick its own
     backend independently and change it live (see "set_stt_backend").
     ``hotwords`` is the per-session vocab bias (see build_vocab_bias) — fed to
-    Whisper's ``hotwords`` and Deepgram's keyword boosting (decode-time
-    biasing), or applied as a post-ASR fuzzy correction under Parakeet. Any
-    cloud/backend failure falls back to local Whisper. All backends reject
-    likely hallucinations before returning."""
-    global _deepgram_cooldown_until, _parakeet_cooldown_until
+    Whisper's ``hotwords``, zipformer's hotwords, and Deepgram's keyword boosting
+    (all decode-time biasing). Any non-Whisper backend failure falls back to
+    local Whisper. All backends reject likely hallucinations before returning."""
+    global _deepgram_cooldown_until, _zipformer_cooldown_until
     backend = (backend or STT_BACKEND).strip().lower()
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
     if len(audio) < VAD_SAMPLE_RATE * 0.2:
@@ -679,13 +662,13 @@ def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "", backend: str = "")
             _deepgram_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
             log.warning(f"[deepgram] call failed ({e}); using Whisper for this utterance, "
                         f"retrying Deepgram in {_BACKEND_COOLDOWN_SEC:.0f}s")
-    if backend == "parakeet" and time.monotonic() >= _parakeet_cooldown_until:
+    if backend == "zipformer" and time.monotonic() >= _zipformer_cooldown_until:
         try:
-            return _transcribe_parakeet(audio, hotwords)
+            return _transcribe_zipformer(audio, hotwords)
         except Exception as e:
-            _parakeet_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
-            log.warning(f"[parakeet] transcribe failed ({e}); using Whisper for this utterance, "
-                        f"retrying Parakeet in {_BACKEND_COOLDOWN_SEC:.0f}s")
+            _zipformer_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
+            log.warning(f"[zipformer] transcribe failed ({e}); using Whisper for this utterance, "
+                        f"retrying zipformer in {_BACKEND_COOLDOWN_SEC:.0f}s")
     return _transcribe_whisper(audio, hotwords)
 
 
@@ -806,7 +789,7 @@ class StartRequest(BaseModel):
     # recognizer should be biased toward (comma/newline separated). Augments the
     # auto-extraction from personas, and seeds Exa enrichment. "" = auto only.
     vocab: str = ""
-    # Optional per-session STT backend override ("whisper"/"parakeet"/"deepgram").
+    # Optional per-session STT backend override ("whisper"/"zipformer"/"deepgram").
     # "" = use the process-wide STT_BACKEND default (see GET /stt_backends for
     # what's actually available). Also changeable live via "set_stt_backend".
     stt_backend: str = ""
@@ -839,9 +822,9 @@ async def list_stt_backends():
     dropdown went stale for exactly this reason: a frontend copy that never
     matched what the backend could actually do)."""
     options = [
-        ("whisper",  "Whisper (local)",       "faster-whisper small.en — decode-time vocab biasing via hotwords"),
-        ("parakeet", "Parakeet (local, MLX)", "NVIDIA Parakeet TDT — 3-4x faster, hallucination-resistant, no hotwords biasing"),
-        ("deepgram", "Deepgram (cloud)",      "Cloud ASR with native keyword boosting. Needs DEEPGRAM_API_KEY."),
+        ("whisper",   "Whisper (local)",         "faster-whisper small.en — hotword biasing, truecased + punctuated, ~1.2s"),
+        ("zipformer", "Zipformer (local, fast)", "sherpa-onnx transducer — ~40ms, hallucination-resistant, decode-time hotword biasing"),
+        ("deepgram",  "Deepgram (cloud)",        "Cloud ASR with native keyword boosting. Needs DEEPGRAM_API_KEY."),
     ]
     return [
         {"id": bid, "label": label, "description": desc, "available": _stt_backend_available(bid)}
@@ -895,7 +878,7 @@ async def start_session(req: StartRequest):
     session_id = str(uuid.uuid4())[:8]
     session = MultiAgentSession(agents=agents)
 
-    # "" -> the process-wide default; an explicit choice ("parakeet"/"deepgram")
+    # "" -> the process-wide default; an explicit choice ("zipformer"/"deepgram")
     # is honored as-is even if not currently available — _transcribe_pcm_f32's
     # own cooldown/fallback handles that gracefully per-utterance rather than
     # rejecting the choice here.
