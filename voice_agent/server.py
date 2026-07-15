@@ -123,7 +123,7 @@ from pydantic import BaseModel
 from orchestrator import parse_session
 from agent_factory import create_agents, AgentConfig
 from session import MultiAgentSession, TurnEvent
-from tts import MODEL_META, get_model, default_voice, OUTPUT_SAMPLE_RATE as TTS_OUTPUT_RATE
+from tts import MODEL_META, get_model, default_voice, CLOUD_TTS_MODELS, OUTPUT_SAMPLE_RATE as TTS_OUTPUT_RATE
 from tools import TOOLS
 from vad import BargeInVAD, SAMPLE_RATE as VAD_SAMPLE_RATE
 import speaker_id
@@ -203,9 +203,15 @@ BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
 # "parakeet": NVIDIA Parakeet TDT 0.6B v2 via parakeet-mlx (Apple GPU/MLX/Metal).
 # 3–4× faster and hallucination-resistant (a transducer — emits nothing on
 # silence), but no hotwords biasing. Set STT_BACKEND=parakeet to use it.
+# "deepgram": Deepgram Nova (cloud) — a pluggable industry-standard backend for
+# benchmarking local vs. cloud. Streams to Deepgram's API with the session vocab
+# as native keyword boosting (decode-time biasing, like Whisper's hotwords but at
+# cloud latency). Needs DEEPGRAM_API_KEY; falls back to Whisper if unavailable.
 STT_BACKEND = os.getenv("STT_BACKEND", "whisper").strip().lower()
 PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
+DEEPGRAM_MODEL = "nova-2"
 _parakeet_disabled = False   # flipped True if Parakeet load/transcribe fails → stick with Whisper
+_deepgram_disabled = False   # flipped True if Deepgram is unavailable → fall back to Whisper
 
 def _stt_use_parakeet() -> bool:
     return STT_BACKEND == "parakeet" and not _parakeet_disabled
@@ -316,6 +322,8 @@ def _warm_models():
             log.warning(f"[warmup] speaker-id failed: {e}")
 
     for mid in MODEL_META:
+        if mid in CLOUD_TTS_MODELS:
+            continue   # cloud backend (Cartesia) — no local weights to warm, and warming = a paid call
         threading.Thread(target=_load_tts, args=(mid,), daemon=True, name=f"warmup-{mid}").start()
     threading.Thread(target=_load_stt, daemon=True, name="warmup-stt").start()
     threading.Thread(target=_load_vad, daemon=True, name="warmup-vad").start()
@@ -620,21 +628,70 @@ def _transcribe_parakeet(audio: np.ndarray, hotwords: str = "") -> str:
 def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "") -> str:
     """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in mic
     stream. Dispatches to the active STT backend (see STT_BACKEND): Whisper by
-    default, or Parakeet. ``hotwords`` is the per-session vocab bias
-    (see build_vocab_bias) — fed to Whisper's ``hotwords`` param, or applied as a
-    post-ASR fuzzy correction under Parakeet. Both backends reject likely
-    hallucinations before returning."""
+    default, or Parakeet / Deepgram. ``hotwords`` is the per-session vocab bias
+    (see build_vocab_bias) — fed to Whisper's ``hotwords`` and Deepgram's keyword
+    boosting (decode-time biasing), or applied as a post-ASR fuzzy correction
+    under Parakeet. Any cloud/backend failure falls back to local Whisper. All
+    backends reject likely hallucinations before returning."""
+    global _deepgram_disabled, _parakeet_disabled
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
     if len(audio) < VAD_SAMPLE_RATE * 0.2:
         return ""   # too short to be a real utterance
+    if STT_BACKEND == "deepgram" and not _deepgram_disabled:
+        try:
+            return _transcribe_deepgram(audio, hotwords)
+        except Exception as e:
+            _deepgram_disabled = True
+            log.warning(f"[deepgram] unavailable ({e}); falling back to Whisper for this run")
     if _stt_use_parakeet():
         try:
             return _transcribe_parakeet(audio, hotwords)
         except Exception as e:
-            global _parakeet_disabled
             _parakeet_disabled = True
             log.warning(f"[parakeet] transcribe failed ({e}); falling back to Whisper")
     return _transcribe_whisper(audio, hotwords)
+
+
+def _transcribe_deepgram(audio: np.ndarray, hotwords: str = "") -> str:
+    """Deepgram Nova (cloud). Sends the buffered utterance as WAV with the session
+    vocab as keyword boosting (server-side decode-time biasing). Rejects likely
+    junk via Deepgram's confidence score + the shared denylist. Raises on any
+    transport/auth error so the dispatcher can fall back to Whisper."""
+    import io, wave, urllib.request, urllib.parse
+    key = os.environ.get("DEEPGRAM_API_KEY", "")
+    if not key:
+        raise RuntimeError("DEEPGRAM_API_KEY not set")
+
+    # float32 [-1,1] → 16-bit PCM WAV (what Deepgram's pre-recorded endpoint wants)
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(VAD_SAMPLE_RATE)
+        w.writeframes(pcm16)
+
+    params = [("model", DEEPGRAM_MODEL), ("language", "en"),
+              ("smart_format", "true"), ("punctuate", "true")]
+    # keyword boosting: one &keywords=term:boost per bias term (boost 2 = moderate)
+    for term in (t for t in hotwords.split(", ") if t) if hotwords else []:
+        params.append(("keywords", f"{term}:2"))
+    url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, data=buf.getvalue(), method="POST",
+        headers={"Authorization": f"Token {key}", "Content-Type": "audio/wav"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        result = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    alt = result["results"]["channels"][0]["alternatives"][0]
+    text = alt.get("transcript", "").strip()
+    conf = alt.get("confidence", 1.0)
+    if not text:
+        return ""
+    if conf < 0.5:
+        log.info(f"[deepgram] rejected (confidence={conf:.2f}): {text!r}")
+        return ""
+    if text.lower().strip(" .!?") in _HALLUCINATION_DENYLIST and conf < 0.8:
+        log.info(f"[deepgram] rejected (denylist, confidence={conf:.2f}): {text!r}")
+        return ""
+    return text
 
 
 def _transcribe_whisper(audio: np.ndarray, hotwords: str = "") -> str:

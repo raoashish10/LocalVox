@@ -29,6 +29,13 @@ log = logging.getLogger(__name__)
 
 OUTPUT_SAMPLE_RATE = 24_000   # everything normalised to 24kHz for the frontend
 
+# Cartesia Sonic (cloud TTS) — a pluggable industry-standard backend alongside
+# the local Kokoro/Piper models, for benchmarking local vs. cloud. Only usable
+# when CARTESIA_API_KEY is set; the voice id is configurable via CARTESIA_VOICE_ID.
+CARTESIA_MODEL_ID = "sonic-2"
+CARTESIA_DEFAULT_VOICE = os.getenv("CARTESIA_VOICE_ID", "a0e99841-438c-4a64-b679-ae501e7d6091")
+CLOUD_TTS_MODELS = {"cartesia"}   # skipped in local warmup (no local weights; a cloud call)
+
 
 # ── model metadata (shown in UI) ─────────────────────────────────────────────
 
@@ -65,6 +72,15 @@ MODEL_META: dict[str, ModelMeta] = {
             {"id": "en_US-ryan-high",     "label": "Ryan (US)"},
             {"id": "en_US-lessac-medium", "label": "Lessac (US)"},
             {"id": "en_GB-alan-medium",   "label": "Alan (GB)"},
+        ],
+    ),
+    "cartesia": ModelMeta(
+        model_id="cartesia",
+        label="Cartesia Sonic (cloud)",
+        size_mb=0,
+        description="Industry-standard cloud TTS, ~90ms real-time. Needs CARTESIA_API_KEY.",
+        voices=[
+            {"id": CARTESIA_DEFAULT_VOICE, "label": "Sonic"},
         ],
     ),
 }
@@ -221,11 +237,55 @@ class PiperModel(TTSModel):
             yield chunk.audio_float_array.astype(np.float32)
 
 
+# ── Cartesia Sonic (cloud) ──────────────────────────────────────────────────────
+
+_cartesia_client = None
+_cartesia_lock = threading.Lock()
+
+
+def _get_cartesia():
+    global _cartesia_client
+    if _cartesia_client is None:
+        with _cartesia_lock:
+            if _cartesia_client is None:
+                key = os.environ.get("CARTESIA_API_KEY", "")
+                if not key:
+                    raise RuntimeError("CARTESIA_API_KEY not set — cannot use the Cartesia TTS backend")
+                from cartesia import Cartesia
+                stats = _load_stats["cartesia"]
+                t0 = time.perf_counter()
+                _cartesia_client = Cartesia(api_key=key)
+                stats.load_ms = (time.perf_counter() - t0) * 1000
+                stats.loaded = True
+                log.info(f"Cartesia client ready in {stats.load_ms:.0f}ms")
+    return _cartesia_client
+
+
+class CartesiaModel(TTSModel):
+    NATIVE_RATE = 24_000   # request raw f32 PCM at 24kHz — matches OUTPUT_SAMPLE_RATE, no resample
+
+    def _stream_native(self, text, voice, stop_event):
+        client = _get_cartesia()
+        # tts.bytes streams raw PCM chunks as they're synthesized (Iterator[bytes]).
+        for chunk in client.tts.bytes(
+            model_id=CARTESIA_MODEL_ID,
+            transcript=text,
+            voice={"mode": "id", "id": voice},
+            output_format={"container": "raw", "encoding": "pcm_f32le", "sample_rate": self.NATIVE_RATE},
+        ):
+            if stop_event and stop_event.is_set():
+                return
+            arr = np.frombuffer(chunk, dtype="<f4")
+            if len(arr):
+                yield arr
+
+
 # ── registry ──────────────────────────────────────────────────────────────────
 
 _model_instances: dict[str, TTSModel] = {
     "kokoro":    KokoroModel(),
     "piper":     PiperModel(),
+    "cartesia":  CartesiaModel(),
 }
 
 
