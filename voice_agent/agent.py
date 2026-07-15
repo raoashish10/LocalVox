@@ -262,7 +262,13 @@ def build_agent(agent_config: AgentConfig, checkpointer=None, team: list[AgentCo
             "time or date, and calculator for math. Use them when the question clearly "
             "benefits from real data; otherwise answer directly. When a search involves "
             "recency (\"recent\", \"latest\", \"this week\", etc.), call get_current_datetime "
-            "alongside web_search so the search is grounded in today's actual date."
+            "alongside web_search so the search is grounded in today's actual date. "
+            "Before you call any tool, FIRST say one short, natural sentence telling the user "
+            "what you're about to look up (for example, \"Let me look that up.\"), and only then "
+            "call the tool — in that same turn, not a later one. This preface is spoken while the "
+            "tool runs, so it must come before the tool call, never after. Once the tool's "
+            "results come back, just give the answer directly; do not say you searched or repeat "
+            "your preface."
         )
 
         anthropic_msgs = _to_anthropic_messages(state["messages"], agent_config.name)
