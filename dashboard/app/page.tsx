@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useCallback, useEffect } from "react";
-import AgentCard from "@/components/AgentCard";
+import AgentCard, { ModelInfo } from "@/components/AgentCard";
 import MessageFeed from "@/components/MessageFeed";
 import SessionInput, { AgentDef } from "@/components/SessionInput";
 import PromptInput from "@/components/PromptInput";
@@ -86,10 +86,16 @@ export default function Home() {
   // "new" means the creation form is open for a brand-new session not yet in the list
   const [creating, setCreating] = useState(false);
   const [tools, setTools] = useState<ToolInfo[]>([]);
+  const [models, setModels] = useState<ModelInfo[]>([]);
 
-  // Tools are global (every agent shares the same registry), so fetch once.
+  // Tools and TTS models are both global (every agent shares the same
+  // registry/available-backends), so fetch once. /models is the source of
+  // truth for which TTS backends actually exist server-side — including any
+  // cloud backend (e.g. Cartesia) only registered there — so the dropdown
+  // can't go stale the way a hardcoded frontend list would.
   useEffect(() => {
     fetch(`${API}/tools`).then((r) => r.json()).then(setTools).catch(() => {});
+    fetch(`${API}/models`).then((r) => r.json()).then(setModels).catch(() => {});
   }, []);
 
   // Per-session refs — keyed by session id
@@ -645,6 +651,7 @@ export default function Home() {
                       key={a.agent_id}
                       agent={a}
                       isActive={active.activeAgentId === a.agent_id}
+                      models={models}
                       onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
                       onModelChange={(agentId, modelId) => changeModel(active.id, agentId, modelId)}
                     />

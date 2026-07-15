@@ -2,40 +2,55 @@
 
 import { Agent } from "@/app/page";
 
-// Voice options per model — fetched from /models at startup, hardcoded here as fallback
-export const MODEL_VOICES: Record<string, { id: string; label: string }[]> = {
-  kokoro: [
-    { id: "af_heart",   label: "Heart" },
-    { id: "am_michael", label: "Michael" },
-    { id: "bf_emma",    label: "Emma" },
-    { id: "bm_george",  label: "George" },
-    { id: "af_nova",    label: "Nova" },
-    { id: "am_liam",    label: "Liam" },
-  ],
-  piper: [
-    { id: "en_US-ryan-high",     label: "Ryan (US)" },
-    { id: "en_US-lessac-medium", label: "Lessac (US)" },
-    { id: "en_GB-alan-medium",   label: "Alan (GB)" },
-  ],
+// Shape returned by GET /models — the source of truth for which TTS backends
+// are actually available (local models AND any cloud backend, e.g. Cartesia,
+// that's registered server-side). Fetched once in page.tsx and passed down.
+export type ModelInfo = {
+  model_id: string;
+  label: string;
+  size_mb: number;
+  description: string;
+  voices: { id: string; label: string }[];
 };
 
-export const MODEL_META: Record<string, { label: string; size_mb: number }> = {
-  kokoro:    { label: "Kokoro 82M",  size_mb: 82 },
-  piper:     { label: "Piper ONNX",  size_mb: 55 },
-};
-
-const ALL_MODELS = Object.entries(MODEL_META).map(([id, m]) => ({ id, ...m }));
+// Hardcoded fallback — used only until the /models fetch resolves (or if it
+// fails), so the dropdown isn't empty on first paint. This previously silently
+// went stale (missing a cloud backend added only server-side) because nothing
+// actually fetched /models; `models` prop below is now the real source.
+const FALLBACK_MODELS: ModelInfo[] = [
+  {
+    model_id: "kokoro", label: "Kokoro 82M", size_mb: 82, description: "",
+    voices: [
+      { id: "af_heart",   label: "Heart" },
+      { id: "am_michael", label: "Michael" },
+      { id: "bf_emma",    label: "Emma" },
+      { id: "bm_george",  label: "George" },
+      { id: "af_nova",    label: "Nova" },
+      { id: "am_liam",    label: "Liam" },
+    ],
+  },
+  {
+    model_id: "piper", label: "Piper ONNX", size_mb: 55, description: "",
+    voices: [
+      { id: "en_US-ryan-high",     label: "Ryan (US)" },
+      { id: "en_US-lessac-medium", label: "Lessac (US)" },
+      { id: "en_GB-alan-medium",   label: "Alan (GB)" },
+    ],
+  },
+];
 
 type Props = {
   agent: Agent;
   isActive: boolean;
+  models?: ModelInfo[];   // from GET /models; falls back to FALLBACK_MODELS if empty/unset
   onVoiceChange: (agentId: string, voice: string) => void;
   onModelChange: (agentId: string, modelId: string) => void;
 };
 
-export default function AgentCard({ agent, isActive, onVoiceChange, onModelChange }: Props) {
-  const voices = MODEL_VOICES[agent.model_id] ?? [];
-  const modelMeta = MODEL_META[agent.model_id];
+export default function AgentCard({ agent, isActive, models, onVoiceChange, onModelChange }: Props) {
+  const allModels = models && models.length > 0 ? models : FALLBACK_MODELS;
+  const modelMeta = allModels.find((m) => m.model_id === agent.model_id);
+  const voices = modelMeta?.voices ?? [];
 
   return (
     <div
@@ -81,9 +96,9 @@ export default function AgentCard({ agent, isActive, onVoiceChange, onModelChang
             onClick={(e) => e.stopPropagation()}
             className="text-[10px] bg-gray-800 border border-gray-700 rounded px-1.5 py-0.5 text-indigo-400 font-mono hover:border-indigo-500/60 focus:outline-none transition-colors cursor-pointer"
           >
-            {ALL_MODELS.map((m) => (
-              <option key={m.id} value={m.id}>
-                {m.label} ({m.size_mb}MB)
+            {allModels.map((m) => (
+              <option key={m.model_id} value={m.model_id}>
+                {m.label} {m.size_mb > 0 ? `(${m.size_mb}MB)` : ""}
               </option>
             ))}
           </select>
