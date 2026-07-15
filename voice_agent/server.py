@@ -512,6 +512,9 @@ def _exa_vocab_terms(seed_terms: list[str]) -> list[str]:
 _VOCAB_FUZZY_THRESHOLD = 85            # spelling ratio (0-100) that alone accepts a rewrite
 _VOCAB_PHONETIC_MIN_CODE_LEN = 6      # only sounds-alike-match metaphone codes at least this long
 _VOCAB_PHONETIC_FUZZY_THRESHOLD = 88  # fuzzy ratio between two (long) metaphone codes to accept
+_VOCAB_MIN_TERM_LEN = 4   # shared floor: below this, a bias term is too short/generic to safely
+                          # match against (post-ASR correction) or boost (Deepgram decode-time) —
+                          # see both use sites for the reproduced failure each guards against
 
 
 def _phonetic_code(s: str) -> str:
@@ -566,7 +569,7 @@ def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB
     words = text.split()
     lower = [w.strip(".,!?;:'\"").lower() for w in words]
     for term in terms:
-        if len(term) < 4:       # too short — matches too eagerly
+        if len(term) < _VOCAB_MIN_TERM_LEN:       # too short — matches too eagerly
             continue
         tw = term.split()
         n = len(tw)
@@ -691,8 +694,18 @@ def _transcribe_deepgram(audio: np.ndarray, hotwords: str = "") -> str:
 
     params = [("model", DEEPGRAM_MODEL), ("language", "en"),
               ("smart_format", "true"), ("punctuate", "true")]
-    # keyword boosting: one &keywords=term:boost per bias term (boost 2 = moderate)
+    # Keyword boosting: one &keywords=term:boost per bias term (boost 2 = moderate).
+    # Short/generic terms are excluded — reproduced live: boosting the auto-
+    # extracted "CE" (from an "online CE courses" persona) made Deepgram
+    # transcribe an isolated "Products." utterance as "CE." outright, while the
+    # exact same audio came back correct with every other bias term applied and
+    # "CE" removed. A short, common-sounding term gets enough of a decode-time
+    # probability boost to hijack unrelated audio that only vaguely rhymes with
+    # it. _VOCAB_MIN_TERM_LEN (4) matches the same floor _apply_vocab_correction
+    # already uses for the identical reason on the Parakeet/post-ASR path.
     for term in (t for t in hotwords.split(", ") if t) if hotwords else []:
+        if len(term) < _VOCAB_MIN_TERM_LEN:
+            continue
         params.append(("keywords", f"{term}:2"))
     url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, data=buf.getvalue(), method="POST",
