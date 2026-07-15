@@ -42,6 +42,7 @@ export type SessionEntry = {
   id: string;
   name: string;
   agentDefs: AgentDef[];   // user-defined agent specs
+  vocab: string;           // user-supplied ASR vocab bias (comma-separated important words)
   agents: Agent[];
   messages: Message[];
   state: SessionState;
@@ -59,11 +60,12 @@ const API = "http://localhost:8000";
 let _counter = 0;
 const uid = () => `s${++_counter}`;
 
-function makeSession(name: string, agentDefs: AgentDef[]): SessionEntry {
+function makeSession(name: string, agentDefs: AgentDef[], vocab: string): SessionEntry {
   return {
     id: uid(),
     name,
     agentDefs,
+    vocab,
     agents: [],
     messages: [],
     state: "defining",
@@ -320,7 +322,7 @@ export default function Home() {
       const res = await fetch(`${API}/session/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agents: session.agentDefs, session_name: session.name }),
+        body: JSON.stringify({ agents: session.agentDefs, session_name: session.name, vocab: session.vocab }),
       });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
@@ -503,8 +505,8 @@ export default function Home() {
 
   // ── creation flow ────────────────────────────────────────────────────────
 
-  const handleCreate = useCallback(async (sessionName: string, agentDefs: AgentDef[]) => {
-    const session = makeSession(sessionName || agentDefs[0]?.name || "Session", agentDefs);
+  const handleCreate = useCallback(async (sessionName: string, agentDefs: AgentDef[], vocab: string) => {
+    const session = makeSession(sessionName || agentDefs[0]?.name || "Session", agentDefs, vocab);
     setSessions((prev) => [...prev, session]);
     setActiveId(session.id);
     setCreating(false);
