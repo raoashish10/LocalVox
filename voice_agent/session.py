@@ -72,7 +72,9 @@ class MultiAgentSession:
         self._history: list[tuple[str, str]] = []
         self._stop_event = threading.Event()
         self.tts_active = False   # True while TTS audio is actively streaming to the client
-        self.vocab_bias = ""      # ASR vocab-bias string, resolved once at /session/start
+        self.vocab_bias = ""      # active ASR vocab-bias string; read live per transcription
+        self.user_vocab: list[str] = []   # the user's typed keywords (editable live via set_vocab)
+        self.exa_vocab: list[str] = []    # Exa-discovered terms from session start, preserved across edits
 
     def interrupt(self):
         self._stop_event.set()

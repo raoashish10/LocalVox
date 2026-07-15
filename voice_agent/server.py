@@ -191,19 +191,19 @@ _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whispe
 BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
 
 # ── STT backend selection ────────────────────────────────────────────────────
-# "parakeet" (default): NVIDIA Parakeet TDT 0.6B v2 via parakeet-mlx, running on
-# the Apple GPU (MLX/Metal). Measured on this M2: ~370ms for a 0.5s barge-in
-# clip and ~600ms for a ~5s utterance (warm) — 3–4× faster than the Whisper
-# small.en CPU path it replaces, and it moves STT off the P-cores that VAD/TTS
-# need. Being a transducer, it emits *nothing* on silence/noise (verified: a 2s
-# silent buffer yields zero tokens), which structurally kills the "Thank you for
-# watching!" hallucination class the avg_logprob gate was fighting. It exposes
-# per-token confidence (used by the gate below) but has NO hotwords/prompt
-# biasing, so the per-session vocab bias is applied as a post-ASR fuzzy
-# correction instead (see _apply_vocab_correction).
-# "whisper": the previous faster-whisper small.en path, kept as a fallback
-# (set STT_BACKEND=whisper). Also used automatically if Parakeet fails to load.
-STT_BACKEND = os.getenv("STT_BACKEND", "parakeet").strip().lower()
+# "whisper" (default): faster-whisper small.en. Slower than Parakeet (~1.2s for a
+# 0.5s clip, ~2.6s for a 5s utterance on this M2, CPU) and more prone to short-
+# clip hallucinations (guarded by the avg_logprob/no_speech gate + denylist), BUT
+# it biases the DECODER toward the session vocab via `hotwords` — so distinctive
+# terms like "Glidewell"/"BruxZir" are produced correctly at the source. Parakeet
+# has no decode-time biasing; its post-ASR fuzzy correction (see
+# _apply_vocab_correction) can only repair *near*-misses, not badly-garbled core
+# terms ("Glidewell"→"Clientville"), so Whisper is the default while vocab
+# accuracy matters most.
+# "parakeet": NVIDIA Parakeet TDT 0.6B v2 via parakeet-mlx (Apple GPU/MLX/Metal).
+# 3–4× faster and hallucination-resistant (a transducer — emits nothing on
+# silence), but no hotwords biasing. Set STT_BACKEND=parakeet to use it.
+STT_BACKEND = os.getenv("STT_BACKEND", "whisper").strip().lower()
 PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
 _parakeet_disabled = False   # flipped True if Parakeet load/transcribe fails → stick with Whisper
 
@@ -461,24 +461,77 @@ def _exa_vocab_terms(seed_terms: list[str]) -> list[str]:
         return []
 
 
-def _resolve_extra_vocab(vocab_raw: str) -> list[str]:
-    """Turn the raw session-setup 'important words' box into the extra_terms list
-    for build_vocab_bias: the user's own comma/newline-separated terms, plus
-    Exa-discovered nouns around them. Blocking (network) — call off the loop."""
-    user_terms = [t.strip() for t in re.split(r"[,\n]", vocab_raw or "") if t.strip()]
-    if not user_terms:
-        return []
-    return user_terms + _exa_vocab_terms(user_terms)
-
-
 # Parakeet has no hotwords/prompt biasing, so the per-session vocab bias is
 # applied AFTER decoding: for each canonical term, slide a same-length word
-# window over the transcript and, when it's a close-but-not-exact fuzzy match,
-# rewrite it to the canonical form. This recovers the "Bruxzer"→"BruxZir",
-# "glidewell dental"→"Glidewell Dental" corrections the Whisper `hotwords` path
-# gave, and — unlike hotwords — it can never steer the decoder into inventing a
-# bias term that wasn't spoken (it only rewrites something already transcribed).
-_VOCAB_FUZZY_THRESHOLD = 85   # rapidfuzz ratio (0-100); below this we leave the transcript alone
+# window over the transcript and rewrite a close match to the canonical form.
+# "Close" is judged by spelling (rapidfuzz string ratio) OR by sound (metaphone
+# phonetic code), so a term whose letters drifted but still sounds right is still
+# caught ("brocksoar"→"BruxZir", "vivinear"→"Vivaneer").
+#
+# The phonetic test is gated to DISTINCTIVE terms — those whose metaphone code is
+# long (≥6 chars). Collision risk scales with how short a code is (measured
+# against a 221k-word dictionary): short codes belong to common words, and
+# sounds-alike-matching them corrupts real speech — e.g. "compost" shares
+# "Composite"'s code "KMPST" exactly, "aesthetic"→"Esthetic", "digitally"→
+# "Digital". A long code like BruxZir's "BRKSSR" has 0 dictionary false-positives
+# even at ratio 85, so a *fuzzy* code match safely accepts "brocksoar"→"BRKSR"
+# (one edit away). Terms with short codes (Vivaneer, Composite, Digital, …) get
+# spelling-only matching — a mis-hearing of those beyond the spelling threshold
+# is left uncorrected rather than risk rewriting a legitimate word. Unlike
+# hotwords this can never invent a term that wasn't spoken (it only rewrites
+# something already transcribed); and mis-hearings that match neither the
+# spelling nor the sound (e.g. "Druxord" vs "BruxZir" — initial consonant AND
+# ending both drifted) are left alone. Only decode-time biasing (Whisper) can
+# recover those.
+_VOCAB_FUZZY_THRESHOLD = 85            # spelling ratio (0-100) that alone accepts a rewrite
+_VOCAB_PHONETIC_MIN_CODE_LEN = 6      # only sounds-alike-match metaphone codes at least this long
+_VOCAB_PHONETIC_FUZZY_THRESHOLD = 88  # fuzzy ratio between two (long) metaphone codes to accept
+
+
+def _phonetic_code(s: str) -> str:
+    """Metaphone code of a word/phrase (letters/digits only, spaces dropped), for
+    sounds-alike matching. Returns "" when jellyfish isn't installed or on any
+    failure — callers then fall back to the fuzzy ratio alone, so phonetic
+    matching is a pure enhancement, never a hard dependency."""
+    try:
+        import jellyfish
+    except ImportError:
+        return ""
+    key = re.sub(r"[^a-z0-9]", "", s.lower())
+    if not key:
+        return ""
+    try:
+        return jellyfish.metaphone(key)
+    except Exception:
+        return ""
+
+
+# A word the ASR legitimately produced must not be "corrected" — only likely
+# mis-transcriptions (out-of-vocabulary tokens) should be. Common English words
+# that merely resemble a bias term ("compost"~"Composite", "aesthetic"~
+# "Esthetic", "dentist"~"Dentistry" — all real risks once Exa adds common-word
+# terms) have to be left alone. We gate corrections on the system word list: a
+# window made entirely of real English words is never rewritten. Loaded once; if
+# no word list is found the guard is simply off (behaviour reverts to
+# spelling/phonetic matching alone).
+_WORDLIST_PATHS = ("/usr/share/dict/words", "/usr/dict/words")
+_english_words: "frozenset[str] | None" = None
+
+
+def _known_words() -> "frozenset[str]":
+    global _english_words
+    if _english_words is None:
+        loaded: frozenset[str] = frozenset()
+        for path in _WORDLIST_PATHS:
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    loaded = frozenset(w.strip().lower() for w in f if w.strip().isalpha())
+                break
+            except OSError:
+                continue
+        _english_words = loaded
+    return _english_words
+
 
 def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB_FUZZY_THRESHOLD) -> str:
     if not text or not terms:
@@ -487,11 +540,13 @@ def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB
     words = text.split()
     lower = [w.strip(".,!?;:'\"").lower() for w in words]
     for term in terms:
-        if len(term) < 4:       # too short — fuzzy-matches too eagerly
+        if len(term) < 4:       # too short — matches too eagerly
             continue
         tw = term.split()
         n = len(tw)
         term_lc = term.lower()
+        term_phon = _phonetic_code(term_lc)
+        long_code = len(term_phon) >= _VOCAB_PHONETIC_MIN_CODE_LEN
         i = 0
         while i + n <= len(words):
             last = words[i + n - 1]
@@ -500,7 +555,17 @@ def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB
             if current == tw:                # already canonical (case-sensitive) — leave it
                 i += n
                 continue
-            if fuzz.ratio(" ".join(lower[i:i + n]), term_lc) >= threshold:
+            window = " ".join(lower[i:i + n])
+            ratio = fuzz.ratio(window, term_lc)
+            # Sounds-alike only for distinctive (long-code) terms — see the note
+            # above on why short codes are spelling-only.
+            sounds_alike = long_code and \
+                fuzz.ratio(_phonetic_code(window), term_phon) >= _VOCAB_PHONETIC_FUZZY_THRESHOLD
+            # Never rewrite a window that's already valid English (see _known_words):
+            # the ASR meant those words; only mis-transcriptions get corrected.
+            known = _known_words()
+            already_valid = bool(known) and all(w in known for w in lower[i:i + n])
+            if not already_valid and (ratio >= threshold or sounds_alike):
                 words[i:i + n] = tw
                 words[i + n - 1] += trailing  # restore the window's trailing punctuation
                 lower[i:i + n] = [w.lower() for w in tw]
@@ -554,9 +619,9 @@ def _transcribe_parakeet(audio: np.ndarray, hotwords: str = "") -> str:
 
 def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "") -> str:
     """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in mic
-    stream. Dispatches to the active STT backend (see STT_BACKEND): Parakeet by
-    default, Whisper as fallback. ``hotwords`` is the per-session vocab bias (see
-    build_vocab_bias) — fed to Whisper's ``hotwords`` param, or applied as a
+    stream. Dispatches to the active STT backend (see STT_BACKEND): Whisper by
+    default, or Parakeet. ``hotwords`` is the per-session vocab bias
+    (see build_vocab_bias) — fed to Whisper's ``hotwords`` param, or applied as a
     post-ASR fuzzy correction under Parakeet. Both backends reject likely
     hallucinations before returning."""
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
@@ -704,13 +769,16 @@ async def start_session(req: StartRequest):
     session_id = str(uuid.uuid4())[:8]
     session = MultiAgentSession(agents=agents)
 
-    # Resolve the ASR vocab bias ONCE, here (not per WS connect): the user's
-    # typed terms + Exa-discovered nouns are network-bound, so run them off the
-    # event loop, then fold them into the persona auto-extraction.
-    extra_terms = await asyncio.get_event_loop().run_in_executor(
-        None, _resolve_extra_vocab, req.vocab
-    )
-    session.vocab_bias = build_vocab_bias(agents, extra_terms=extra_terms)
+    # Resolve the ASR vocab bias ONCE here (network-bound: Exa + LLM), off the
+    # event loop. Keep the user's typed terms and the Exa-discovered terms SPLIT
+    # so a later live edit (set_vocab) can replace the user's part while keeping
+    # what Exa found at start.
+    session.user_vocab = [t.strip() for t in re.split(r"[,\n]", req.vocab) if t.strip()]
+    if session.user_vocab:
+        session.exa_vocab = await asyncio.get_event_loop().run_in_executor(
+            None, _exa_vocab_terms, session.user_vocab
+        )
+    session.vocab_bias = build_vocab_bias(agents, extra_terms=session.user_vocab + session.exa_vocab)
 
     _sessions[session_id] = session
     log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}")
@@ -733,16 +801,15 @@ async def stream_session(websocket: WebSocket, session_id: str):
     vad = BargeInVAD()
     dictation_vad = BargeInVAD()   # separate hysteresis state from the barge-in `vad` above
 
-    # Domain-vocabulary bias for this session's ASR calls — resolved once at
+    # Domain-vocabulary bias for this session's ASR calls — resolved at
     # /session/start (user's words + Exa-discovered nouns + persona extraction;
-    # see start_session / build_vocab_bias) and passed into every
-    # _transcribe_pcm_f32 call below so context-specific proper nouns
-    # (e.g. "Glidewell Dental") transcribe correctly. Falls back to a fresh
-    # persona-only extraction if the session predates that step. "" leaves
-    # transcription behavior unchanged.
-    vocab_bias = session.vocab_bias or build_vocab_bias(session.agents)
-    if vocab_bias:
-        log.info(f"[session {session_id}] ASR vocab bias: {vocab_bias!r}")
+    # see start_session / build_vocab_bias). Every transcribe call below reads
+    # session.vocab_bias LIVE (not a captured copy), so a "set_vocab" message can
+    # edit the keywords mid-session and take effect on the very next utterance.
+    if not session.vocab_bias:
+        session.vocab_bias = build_vocab_bias(session.agents)   # pre-existing session fallback
+    if session.vocab_bias:
+        log.info(f"[session {session_id}] ASR vocab bias: {session.vocab_bias!r}")
 
     # Turn lifecycle: each turn (routing + all agents' text/TTS) runs as its own
     # background task so this handler's receive loop stays free to read
@@ -1052,7 +1119,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                         nonlocal barge_in_partial_inflight
                         try:
                             text = await asyncio.wait_for(
-                                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias),
+                                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias),
                                 timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
                             )
                             if text.strip():
@@ -1141,7 +1208,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
         try:
             transcript = await asyncio.wait_for(
-                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias),
+                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias),
                 timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
             )
         except asyncio.TimeoutError:
@@ -1195,7 +1262,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         dictation_active = False
         pcm = bytes(dictation_buffer)
         dictation_buffer = bytearray()
-        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias)
+        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias)
         log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
         await _safe_send({"type": "dictation_result", "text": text})
 
@@ -1229,7 +1296,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         async def _run_partial():
             nonlocal dictation_partial_inflight
             try:
-                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias)
+                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias)
                 if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
                     await websocket.send_json({"type": "partial_transcript", "text": text})
             except Exception as e:
@@ -1266,6 +1333,18 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 session.update_voice(data.get("agent_id", ""), data.get("voice", ""))
             elif msg_type == "set_model":
                 session.update_model(data.get("agent_id", ""), data.get("model_id", ""))
+            elif msg_type == "set_vocab":
+                # Live keyword edit: replace the user's terms, keep the Exa-
+                # discovered ones from session start, rebuild the bias. Instant
+                # (no network) — effective on the next utterance since transcribe
+                # reads session.vocab_bias live. Ack back so the UI can show what
+                # is actually active (user terms + Exa + persona extraction).
+                session.user_vocab = [t.strip() for t in re.split(r"[,\n]", data.get("vocab", "")) if t.strip()]
+                session.vocab_bias = build_vocab_bias(
+                    session.agents, extra_terms=session.user_vocab + session.exa_vocab
+                )
+                log.info(f"[session {session_id}] vocab updated live: {session.vocab_bias!r}")
+                await websocket.send_json({"type": "vocab_updated", "vocab_bias": session.vocab_bias})
             elif msg_type == "interrupt":
                 session.interrupt()
     except WebSocketDisconnect:
