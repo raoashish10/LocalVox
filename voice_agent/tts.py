@@ -266,8 +266,15 @@ class CartesiaModel(TTSModel):
 
     def _stream_native(self, text, voice, stop_event):
         client = _get_cartesia()
-        # tts.bytes streams raw PCM chunks as they're synthesized (Iterator[bytes]).
-        for chunk in client.tts.bytes(
+        # tts.bytes() BUFFERS THE ENTIRE SYNTHESIS before returning anything —
+        # measured 3.9s to first (and only) chunk for a two-sentence paragraph,
+        # which defeats the entire reason to use Cartesia (Sonic's real selling
+        # point is ~90ms streaming latency) and would make TTFA look artificially
+        # terrible. tts.sse() is the actual incremental endpoint: each `chunk`
+        # event carries raw PCM bytes in `.audio` as soon as that slice is ready
+        # (measured ~300ms to first event). The final event is a distinct
+        # TTSSSEDoneEvent with no `.audio` field, so gate on event.type == "chunk".
+        for event in client.tts.sse(
             model_id=CARTESIA_MODEL_ID,
             transcript=text,
             voice={"mode": "id", "id": voice},
@@ -275,7 +282,9 @@ class CartesiaModel(TTSModel):
         ):
             if stop_event and stop_event.is_set():
                 return
-            arr = np.frombuffer(chunk, dtype="<f4")
+            if event.type != "chunk" or not event.audio:
+                continue
+            arr = np.frombuffer(event.audio, dtype="<f4")
             if len(arr):
                 yield arr
 
