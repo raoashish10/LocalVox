@@ -542,6 +542,14 @@ export default function Home() {
     }
   }, []);
 
+  const changeVocab = useCallback((sessionId: string, vocab: string) => {
+    setSessions((prev) => prev.map((s) => s.id === sessionId ? { ...s, vocab } : s));
+    const ws = wsRefs.current[sessionId];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "set_vocab", vocab }));
+    }
+  }, []);
+
   const sendPrompt = useCallback((sessionId: string, text: string) => {
     const ws = wsRefs.current[sessionId];
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -643,6 +651,7 @@ export default function Home() {
                   ))}
                 </div>
                 <ToolsBar tools={tools} />
+                <KeywordEditor value={active.vocab} onChange={(v) => changeVocab(active.id, v)} />
               </div>
             )}
 
@@ -722,5 +731,31 @@ function AgentIcon() {
       <circle cx="12" cy="8" r="4" />
       <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
     </svg>
+  );
+}
+
+// Live ASR keyword editor — edits the session's vocab bias mid-conversation.
+// Debounced so we don't fire a set_vocab per keystroke; takes effect on the
+// next utterance (backend reads session.vocab_bias live).
+function KeywordEditor({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [text, setText] = useState(value);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => { setText(value); }, [value]);
+  const handle = (v: string) => {
+    setText(v);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => onChange(v), 500);
+  };
+  return (
+    <div className="flex items-center gap-2">
+      <span className="text-[11px] font-medium text-gray-500 uppercase tracking-wider shrink-0">Keywords</span>
+      <input
+        type="text"
+        value={text}
+        onChange={(e) => handle(e.target.value)}
+        placeholder="Add important words live — comma-separated (applies to the next utterance)"
+        className="flex-1 bg-gray-900 border border-gray-700 focus:border-indigo-500/60 rounded-lg px-3 py-1.5 text-xs text-gray-100 placeholder-gray-600 focus:outline-none transition-colors"
+      />
+    </div>
   );
 }
