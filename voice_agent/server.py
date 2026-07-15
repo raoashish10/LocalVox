@@ -210,11 +210,24 @@ BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
 STT_BACKEND = os.getenv("STT_BACKEND", "whisper").strip().lower()
 PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
 DEEPGRAM_MODEL = "nova-2"
-_parakeet_disabled = False   # flipped True if Parakeet load/transcribe fails → stick with Whisper
-_deepgram_disabled = False   # flipped True if Deepgram is unavailable → fall back to Whisper
+
+# On a failure we fall back to Whisper for that ONE utterance and cool down for
+# _BACKEND_COOLDOWN_SEC before retrying the real backend — NOT a permanent
+# disable. Deepgram/Parakeet failures are usually transient (a network blip, a
+# one-off bad response, a momentary GPU hiccup); a single such failure
+# permanently pinning the session to Whisper for its entire remaining lifetime
+# (with only one easy-to-miss log line as evidence) was a real bug — a session
+# could silently never use the intended cloud/fast backend again after minute
+# one. A cooldown self-heals automatically on the next utterance once it's
+# passed, while still avoiding hammering a backend that's genuinely down (e.g.
+# during an outage, each retry would otherwise cost up to Deepgram's 15s
+# timeout on every single barge-in).
+_BACKEND_COOLDOWN_SEC = 30.0
+_parakeet_cooldown_until = 0.0
+_deepgram_cooldown_until = 0.0
 
 def _stt_use_parakeet() -> bool:
-    return STT_BACKEND == "parakeet" and not _parakeet_disabled
+    return STT_BACKEND == "parakeet" and time.monotonic() >= _parakeet_cooldown_until
 
 WHISPER_MODEL = "small.en"          # NOTE: switched off distil-small.en specifically to enable
                                      # the per-session vocabulary bias (see build_vocab_bias /
@@ -298,8 +311,13 @@ def _warm_models():
                 log.info("[warmup] parakeet ready")
                 return
             except Exception as e:
-                global _parakeet_disabled
-                _parakeet_disabled = True
+                # Unlike a per-utterance transcribe failure (see _transcribe_pcm_f32,
+                # which uses a short retry cooldown), a WARMUP failure means the
+                # model/dependency itself is broken (missing mlx/parakeet-mlx,
+                # failed weight download) — that won't self-heal by retrying in
+                # 30s, so disable for the rest of this process's lifetime.
+                global _parakeet_cooldown_until
+                _parakeet_cooldown_until = float("inf")
                 log.warning(f"[warmup] parakeet failed ({e}); falling back to Whisper")
         try:
             _get_whisper()
@@ -633,22 +651,24 @@ def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "") -> str:
     boosting (decode-time biasing), or applied as a post-ASR fuzzy correction
     under Parakeet. Any cloud/backend failure falls back to local Whisper. All
     backends reject likely hallucinations before returning."""
-    global _deepgram_disabled, _parakeet_disabled
+    global _deepgram_cooldown_until, _parakeet_cooldown_until
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
     if len(audio) < VAD_SAMPLE_RATE * 0.2:
         return ""   # too short to be a real utterance
-    if STT_BACKEND == "deepgram" and not _deepgram_disabled:
+    if STT_BACKEND == "deepgram" and time.monotonic() >= _deepgram_cooldown_until:
         try:
             return _transcribe_deepgram(audio, hotwords)
         except Exception as e:
-            _deepgram_disabled = True
-            log.warning(f"[deepgram] unavailable ({e}); falling back to Whisper for this run")
+            _deepgram_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
+            log.warning(f"[deepgram] call failed ({e}); using Whisper for this utterance, "
+                        f"retrying Deepgram in {_BACKEND_COOLDOWN_SEC:.0f}s")
     if _stt_use_parakeet():
         try:
             return _transcribe_parakeet(audio, hotwords)
         except Exception as e:
-            _parakeet_disabled = True
-            log.warning(f"[parakeet] transcribe failed ({e}); falling back to Whisper")
+            _parakeet_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
+            log.warning(f"[parakeet] transcribe failed ({e}); using Whisper for this utterance, "
+                        f"retrying Parakeet in {_BACKEND_COOLDOWN_SEC:.0f}s")
     return _transcribe_whisper(audio, hotwords)
 
 
