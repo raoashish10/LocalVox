@@ -274,19 +274,34 @@ class CartesiaModel(TTSModel):
         # event carries raw PCM bytes in `.audio` as soon as that slice is ready
         # (measured ~300ms to first event). The final event is a distinct
         # TTSSSEDoneEvent with no `.audio` field, so gate on event.type == "chunk".
-        for event in client.tts.sse(
+        #
+        # MUST use the SDK's `with` support (context manager -> .close() ->
+        # response.close()) rather than plain `for event in client.tts.sse(...)`.
+        # The Stream object does `self._iterator = self.__stream__()` — a
+        # bound-method generator whose frame holds a reference back to `self`,
+        # i.e. a genuine reference cycle. Breaking out of a bare `for` loop early
+        # (via `return` on stop_event) only drops the loop's OWN reference; the
+        # cycle keeps the object (and its open httpx connection) alive until
+        # Python's cyclic GC eventually runs, which is not deterministic or
+        # immediate — measured zero close() calls even ms after an early return.
+        # On barge-in this would leave Cartesia's server generating and pushing
+        # audio into a socket nobody is reading, for an unbounded stretch of
+        # wall-clock time. `with` calls close() deterministically the instant we
+        # exit the block, for every exit path (return, break, or exception).
+        with client.tts.sse(
             model_id=CARTESIA_MODEL_ID,
             transcript=text,
             voice={"mode": "id", "id": voice},
             output_format={"container": "raw", "encoding": "pcm_f32le", "sample_rate": self.NATIVE_RATE},
-        ):
-            if stop_event and stop_event.is_set():
-                return
-            if event.type != "chunk" or not event.audio:
-                continue
-            arr = np.frombuffer(event.audio, dtype="<f4")
-            if len(arr):
-                yield arr
+        ) as stream:
+            for event in stream:
+                if stop_event and stop_event.is_set():
+                    return
+                if event.type != "chunk" or not event.audio:
+                    continue
+                arr = np.frombuffer(event.audio, dtype="<f4")
+                if len(arr):
+                    yield arr
 
 
 # ── registry ──────────────────────────────────────────────────────────────────
