@@ -72,6 +72,7 @@ class MultiAgentSession:
         self._history: list[tuple[str, str]] = []
         self._stop_event = threading.Event()
         self.tts_active = False   # True while TTS audio is actively streaming to the client
+        self.vocab_bias = ""      # ASR vocab-bias string, resolved once at /session/start
 
     def interrupt(self):
         self._stop_event.set()

@@ -104,6 +104,7 @@ Run with:
 from __future__ import annotations
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -352,42 +353,122 @@ _BIAS_STOPWORDS = {
 _BIAS_MAX_CHARS = 400   # keep well under Whisper's practical hotwords token budget
 
 
-def build_vocab_bias(agents) -> str:
-    """Extract a domain-vocabulary bias string from a session's agent personas
-    (and names) so Whisper can be steered toward context-specific proper nouns
-    it would otherwise mis-transcribe (e.g. "Glidewell Dental").
+def build_vocab_bias(agents, extra_terms: list[str] | None = None) -> str:
+    """Build a domain-vocabulary bias string for a session's ASR calls so the
+    recognizer is steered toward context-specific proper nouns it would
+    otherwise mis-transcribe (e.g. "Glidewell Dental").
 
-    Heuristic: pull capitalized word sequences (single or multi-word) out of
-    each agent's name + persona, drop position-only capitalizations (sentence
-    starts like "You"/"Here", via a stopword filter), dedupe preserving order,
-    and cap total length to stay within Whisper's practical prompt budget.
+    Two sources, merged in priority order:
+      1. ``extra_terms`` — words the USER supplied (plus any Exa-discovered
+         nouns, see _exa_vocab_terms). Placed FIRST so they survive the length
+         cap and take precedence, and kept verbatim — they skip the
+         capitalization/stopword filter since they were given explicitly, not
+         scraped.
+      2. Auto-extracted from each agent's name + persona — runs of Capitalized
+         words (single or multi-word), minus position-only capitalizations
+         (sentence starts like "You"/"Here", via a stopword filter).
+    Deduped preserving order, capped to Whisper's practical prompt budget.
     Returns "" when nothing useful is found — callers then behave exactly as
     before (no bias)."""
     terms: list[str] = []
     seen: set[str] = set()
+
+    def _add(phrase: str) -> None:
+        phrase = " ".join(phrase.split())   # normalize internal whitespace
+        key = phrase.lower()
+        if phrase and key not in seen:
+            seen.add(key)
+            terms.append(phrase)
+
+    for t in (extra_terms or []):
+        _add(t)
+
     for agent in agents or []:
         blob = f"{getattr(agent, 'name', '')}. {getattr(agent, 'persona', '')}"
         # Runs of Capitalized words, allowing possessives and internal
         # connectors so multi-word proper nouns survive intact
         # (e.g. "Glidewell Dental", "BruxZir").
         for match in re.findall(r"[A-Z][A-Za-z0-9]*(?:['’]s|[\s&/-]+[A-Z][A-Za-z0-9]*)*", blob):
-            phrase = " ".join(match.split())   # normalize internal whitespace
+            phrase = " ".join(match.split())
             words = phrase.split()
             # A lone capitalized token is only kept if it isn't a common word
             # capitalized by position; multi-word phrases are almost always
             # genuine proper nouns, so keep those as-is.
             if len(words) == 1 and words[0].lower().rstrip("’'s") in _BIAS_STOPWORDS:
                 continue
-            key = phrase.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            terms.append(phrase)
+            _add(phrase)
 
     bias = ", ".join(terms)
     if len(bias) > _BIAS_MAX_CHARS:
         bias = bias[:_BIAS_MAX_CHARS].rsplit(", ", 1)[0]
     return bias
+
+
+def _exa_vocab_terms(seed_terms: list[str]) -> list[str]:
+    """Best-effort vocabulary enrichment: web-search the user's own vocab words
+    (via Exa) and pull domain nouns/proper-nouns out of the results, so the ASR
+    bias also covers terms the user didn't type but that surround their topic
+    (e.g. typing "Glidewell veneers" surfaces "Vivaneer", "BruxZir", "zirconia").
+
+    Fully optional and non-blocking to correctness: returns [] when there's no
+    EXA_API_KEY / ANTHROPIC_API_KEY, no seed terms, or on any failure — the
+    session just falls back to the user's typed terms + persona extraction. Runs
+    once at session start (see start_session), off the event loop."""
+    seed = ", ".join(t for t in seed_terms if t).strip()
+    exa_key = os.environ.get("EXA_API_KEY", "")
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not seed or not exa_key or not anthropic_key:
+        return []
+
+    # 1. Exa search on the user's seed terms → concatenated result text.
+    try:
+        from tools import _http_post
+        raw = _http_post(
+            "https://api.exa.ai/search",
+            {"query": seed, "numResults": 5, "contents": {"text": {"maxCharacters": 500}}},
+            headers={"x-api-key": exa_key},
+        )
+        results = json.loads(raw).get("results", [])
+        corpus = " ".join(f"{r.get('title', '')} {(r.get('text') or '')}" for r in results).strip()
+    except Exception as e:
+        log.warning(f"[vocab] Exa enrichment search failed: {e}")
+        return []
+    if not corpus:
+        return []
+
+    # 2. Haiku pulls the speech-relevant nouns/proper-nouns out of that text.
+    try:
+        from anthropic import Anthropic
+        client = Anthropic(api_key=anthropic_key)
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=200,
+            system=(
+                "You extract vocabulary for a speech recognizer. From the provided web-search text "
+                "about the user's topic, list the domain-specific proper nouns, brand and product "
+                "names, and technical jargon a speech-to-text system should be biased toward. Only "
+                "include terms that actually appear in the text. Return them as a single "
+                "comma-separated line, nothing else. No more than 25 terms."
+            ),
+            messages=[{"role": "user", "content": f"Topic: {seed}\n\nText:\n{corpus[:2500]}"}],
+        )
+        line = resp.content[0].text.strip()
+        found = [t.strip() for t in line.split(",") if t.strip()]
+        log.info(f"[vocab] Exa+LLM enrichment for {seed!r} → {found}")
+        return found
+    except Exception as e:
+        log.warning(f"[vocab] vocab-term extraction failed: {e}")
+        return []
+
+
+def _resolve_extra_vocab(vocab_raw: str) -> list[str]:
+    """Turn the raw session-setup 'important words' box into the extra_terms list
+    for build_vocab_bias: the user's own comma/newline-separated terms, plus
+    Exa-discovered nouns around them. Blocking (network) — call off the loop."""
+    user_terms = [t.strip() for t in re.split(r"[,\n]", vocab_raw or "") if t.strip()]
+    if not user_terms:
+        return []
+    return user_terms + _exa_vocab_terms(user_terms)
 
 
 # Parakeet has no hotwords/prompt biasing, so the per-session vocab bias is
@@ -552,6 +633,10 @@ class StartRequest(BaseModel):
     # Orchestrator (LLM) path is removed — personas are always user-defined.
     agents: list[AgentDef]
     session_name: str = ""
+    # Optional user-supplied ASR vocabulary — important words/proper nouns the
+    # recognizer should be biased toward (comma/newline separated). Augments the
+    # auto-extraction from personas, and seeds Exa enrichment. "" = auto only.
+    vocab: str = ""
 
 
 class StartResponse(BaseModel):
@@ -617,8 +702,20 @@ async def start_session(req: StartRequest):
     agent_defs = [{"name": a.name, "persona": a.persona} for a in req.agents]
     agents = create_agents(agent_defs)
     session_id = str(uuid.uuid4())[:8]
-    _sessions[session_id] = MultiAgentSession(agents=agents)
+    session = MultiAgentSession(agents=agents)
+
+    # Resolve the ASR vocab bias ONCE, here (not per WS connect): the user's
+    # typed terms + Exa-discovered nouns are network-bound, so run them off the
+    # event loop, then fold them into the persona auto-extraction.
+    extra_terms = await asyncio.get_event_loop().run_in_executor(
+        None, _resolve_extra_vocab, req.vocab
+    )
+    session.vocab_bias = build_vocab_bias(agents, extra_terms=extra_terms)
+
+    _sessions[session_id] = session
     log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}")
+    if session.vocab_bias:
+        log.info(f"[session {session_id}] ASR vocab bias: {session.vocab_bias!r}")
     return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents])
 
 
@@ -636,12 +733,14 @@ async def stream_session(websocket: WebSocket, session_id: str):
     vad = BargeInVAD()
     dictation_vad = BargeInVAD()   # separate hysteresis state from the barge-in `vad` above
 
-    # Domain-vocabulary bias for this session's Whisper calls — built once here
-    # (not per frame) from the agents' names + personas, then passed as hotwords
-    # into every _transcribe_pcm_f32 call below so context-specific proper nouns
-    # (e.g. "Glidewell Dental") transcribe correctly. "" when nothing extractable,
-    # which leaves transcription behavior unchanged.
-    vocab_bias = build_vocab_bias(session.agents)
+    # Domain-vocabulary bias for this session's ASR calls — resolved once at
+    # /session/start (user's words + Exa-discovered nouns + persona extraction;
+    # see start_session / build_vocab_bias) and passed into every
+    # _transcribe_pcm_f32 call below so context-specific proper nouns
+    # (e.g. "Glidewell Dental") transcribe correctly. Falls back to a fresh
+    # persona-only extraction if the session predates that step. "" leaves
+    # transcription behavior unchanged.
+    vocab_bias = session.vocab_bias or build_vocab_bias(session.agents)
     if vocab_bias:
         log.info(f"[session {session_id}] ASR vocab bias: {vocab_bias!r}")
 
