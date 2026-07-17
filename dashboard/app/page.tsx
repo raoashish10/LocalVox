@@ -676,14 +676,7 @@ export default function Home() {
                   ))}
                 </div>
                 <ToolsBar tools={tools} />
-                <div className="flex items-center gap-3">
-                  <KeywordEditor value={active.vocab} onChange={(v) => changeVocab(active.id, v)} />
-                  <SttBackendSelector
-                    value={active.sttBackend}
-                    options={sttBackends}
-                    onChange={(backend) => changeSttBackend(active.id, backend)}
-                  />
-                </div>
+                <KeywordEditor value={active.vocab} onChange={(v) => changeVocab(active.id, v)} />
               </div>
             )}
 
@@ -712,7 +705,14 @@ export default function Home() {
 
             {/* Prompt */}
             {(isReady || active.state === "thinking" || active.state === "speaking") && (
-              <div className="shrink-0 border-t border-gray-800 px-6 py-4">
+              <div className="shrink-0 border-t border-gray-800 px-6 py-4 space-y-2">
+                <div className="flex justify-end">
+                  <SttBackendSelector
+                    value={active.sttBackend}
+                    options={sttBackends}
+                    onChange={(backend) => changeSttBackend(active.id, backend)}
+                  />
+                </div>
                 <PromptInput
                   onSubmit={(text) => sendPrompt(active.id, text)}
                   micState={active.micState}

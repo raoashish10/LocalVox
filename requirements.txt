@@ -18,8 +18,7 @@ ddgs>=9.0.0   # PyPI renamed "duckduckgo-search" to this; the old name is a brok
 sounddevice>=0.5.0
 soundfile>=0.12.0
 faster-whisper>=1.0.0   # default STT backend (STT_BACKEND=whisper) — truecased, hotword biasing
-sherpa-onnx>=1.13.0     # fast local STT (STT_BACKEND=zipformer) — transducer with decode-time hotwords
-sentencepiece>=0.2.0    # derives the BPE vocab sherpa needs to tokenize hotwords
+mlx-whisper>=0.4.0      # fast local STT (STT_BACKEND=mlx-whisper) — same model on the M2 GPU
 rapidfuzz>=3.0.0        # post-ASR vocab correction (casing restore + fuzzy fallback)
 jellyfish>=1.0.0        # phonetic (metaphone) sounds-alike matching for vocab correction
 kokoro>=0.9.0
