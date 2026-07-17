@@ -8,16 +8,17 @@ export type AgentDef = {
 };
 
 type Props = {
-  onSubmit: (sessionName: string, agents: AgentDef[]) => void;
+  onSubmit: (sessionName: string, agents: AgentDef[], vocab: string) => void;
   disabled: boolean;
 };
 
 const EMPTY_AGENT = (): AgentDef => ({ name: "", persona: "" });
 
-const PRESETS: { label: string; sessionName: string; agents: AgentDef[] }[] = [
+const PRESETS: { label: string; sessionName: string; vocab?: string; agents: AgentDef[] }[] = [
   {
     label: "Glidewell Dental",
     sessionName: "Glidewell Dental",
+    vocab: "BruxZir, Vivaneer, zirconia",
     agents: [
       {
         name: "Solutions Support",
@@ -41,6 +42,7 @@ const PRESETS: { label: string; sessionName: string; agents: AgentDef[] }[] = [
 
 export default function SessionInput({ onSubmit, disabled }: Props) {
   const [sessionName, setSessionName] = useState("");
+  const [vocab, setVocab] = useState("");
   const [agents, setAgents] = useState<AgentDef[]>([EMPTY_AGENT()]);
   // Which agent index (if any) is currently recording via mic
   const [listeningIdx, setListeningIdx] = useState<number | null>(null);
@@ -108,12 +110,13 @@ export default function SessionInput({ onSubmit, disabled }: Props) {
     if (!canLaunch) return;
     stopMic();
     const name = sessionName.trim() || agents[0].name.trim();
-    onSubmit(name, agents);
+    onSubmit(name, agents, vocab.trim());
   };
 
   const applyPreset = (preset: (typeof PRESETS)[number]) => {
     stopMic();
     setSessionName(preset.sessionName);
+    setVocab(preset.vocab ?? "");
     setAgents(preset.agents.map((a) => ({ ...a })));
   };
 
@@ -151,6 +154,25 @@ export default function SessionInput({ onSubmit, disabled }: Props) {
           disabled={disabled}
           className="w-full bg-gray-900 border border-gray-700 focus:border-indigo-500/70 rounded-xl px-3 py-2 text-sm text-gray-100 placeholder-gray-600 focus:outline-none transition-colors"
         />
+      </div>
+
+      {/* Important words (ASR vocab bias) */}
+      <div>
+        <label className="block text-xs font-medium text-gray-500 uppercase tracking-wider mb-1.5">
+          Important words <span className="normal-case font-normal">(optional)</span>
+        </label>
+        <input
+          type="text"
+          value={vocab}
+          onChange={(e) => setVocab(e.target.value)}
+          placeholder="Names, brands, jargon — comma-separated (e.g. BruxZir, Vivaneer, zirconia)"
+          disabled={disabled}
+          className="w-full bg-gray-900 border border-gray-700 focus:border-indigo-500/70 rounded-xl px-3 py-2 text-sm text-gray-100 placeholder-gray-600 focus:outline-none transition-colors"
+        />
+        <p className="text-[11px] text-gray-600 mt-1">
+          Biases speech recognition toward these terms. We also search the web to
+          auto-discover related product names and jargon.
+        </p>
       </div>
 
       {/* Agent rows */}

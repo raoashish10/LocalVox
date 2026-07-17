@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useRef, useCallback, useEffect } from "react";
-import AgentCard from "@/components/AgentCard";
+import AgentCard, { ModelInfo } from "@/components/AgentCard";
 import MessageFeed from "@/components/MessageFeed";
 import SessionInput, { AgentDef } from "@/components/SessionInput";
 import PromptInput from "@/components/PromptInput";
@@ -35,6 +35,8 @@ export type Message = {
   tool_calls?: string[];
 };
 
+export type SttBackendInfo = { id: string; label: string; description: string; available: boolean };
+
 export type SessionState = "defining" | "starting" | "ready" | "thinking" | "speaking" | "error";
 export type MicState = "idle" | "listening" | "transcribing";
 
@@ -42,6 +44,8 @@ export type SessionEntry = {
   id: string;
   name: string;
   agentDefs: AgentDef[];   // user-defined agent specs
+  vocab: string;           // user-supplied ASR vocab bias (comma-separated important words)
+  sttBackend: string;      // active STT backend for this session ("" until /session/start resolves it)
   agents: Agent[];
   messages: Message[];
   state: SessionState;
@@ -59,11 +63,13 @@ const API = "http://localhost:8000";
 let _counter = 0;
 const uid = () => `s${++_counter}`;
 
-function makeSession(name: string, agentDefs: AgentDef[]): SessionEntry {
+function makeSession(name: string, agentDefs: AgentDef[], vocab: string): SessionEntry {
   return {
     id: uid(),
     name,
     agentDefs,
+    vocab,
+    sttBackend: "",
     agents: [],
     messages: [],
     state: "defining",
@@ -74,7 +80,7 @@ function makeSession(name: string, agentDefs: AgentDef[]): SessionEntry {
     liveTranscript: "",
     activeTools: [],
     awaitingReply: false,
-    listeningEnabled: true,
+    listeningEnabled: false,   // voice mode starts OFF — the user clicks "Start" to enable it
   };
 }
 
@@ -84,10 +90,19 @@ export default function Home() {
   // "new" means the creation form is open for a brand-new session not yet in the list
   const [creating, setCreating] = useState(false);
   const [tools, setTools] = useState<ToolInfo[]>([]);
+  const [models, setModels] = useState<ModelInfo[]>([]);
+  const [sttBackends, setSttBackends] = useState<SttBackendInfo[]>([]);
 
-  // Tools are global (every agent shares the same registry), so fetch once.
+  // Tools, TTS models, and STT backends are all global (every session shares
+  // the same registry/available-backends), so fetch once. Both /models and
+  // /stt_backends are the source of truth for what's ACTUALLY usable
+  // server-side (checking real deps/API keys) — a hardcoded frontend copy of
+  // either previously went stale exactly once already (the TTS model
+  // dropdown), so this list is never duplicated locally again.
   useEffect(() => {
     fetch(`${API}/tools`).then((r) => r.json()).then(setTools).catch(() => {});
+    fetch(`${API}/models`).then((r) => r.json()).then(setModels).catch(() => {});
+    fetch(`${API}/stt_backends`).then((r) => r.json()).then(setSttBackends).catch(() => {});
   }, []);
 
   // Per-session refs — keyed by session id
@@ -249,7 +264,7 @@ export default function Home() {
   }, [updateSession]);
 
   const toggleListening = useCallback((id: string) => {
-    const next = !(listeningEnabledRef.current[id] ?? true);
+    const next = !(listeningEnabledRef.current[id] ?? false);
     listeningEnabledRef.current[id] = next;
     updateSession(id, { listeningEnabled: next });
   }, [updateSession]);
@@ -314,13 +329,16 @@ export default function Home() {
     activeMsgIdRefs.current[session.id] = {};
     pendingTurnMetaRefs.current[session.id] = {};
     currentTurnIdRef.current[session.id] = "__none__";
-    listeningEnabledRef.current[session.id] = true;
+    listeningEnabledRef.current[session.id] = false;   // matches the "starts stopped" default in makeSession
 
     try {
       const res = await fetch(`${API}/session/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agents: session.agentDefs, session_name: session.name }),
+        body: JSON.stringify({
+          agents: session.agentDefs, session_name: session.name,
+          vocab: session.vocab, stt_backend: session.sttBackend,
+        }),
       });
       if (!res.ok) throw new Error(await res.text());
       const data = await res.json();
@@ -332,7 +350,7 @@ export default function Home() {
       agents.forEach((a) => { agentMap[a.agent_id] = a; });
       agentMapRefs.current[session.id] = agentMap;
 
-      updateSession(session.id, { agents, backendId: data.session_id });
+      updateSession(session.id, { agents, backendId: data.session_id, sttBackend: data.stt_backend });
 
       const ws = new WebSocket(`ws://localhost:8000/session/${data.session_id}/stream`);
       wsRefs.current[session.id] = ws;
@@ -503,8 +521,8 @@ export default function Home() {
 
   // ── creation flow ────────────────────────────────────────────────────────
 
-  const handleCreate = useCallback(async (sessionName: string, agentDefs: AgentDef[]) => {
-    const session = makeSession(sessionName || agentDefs[0]?.name || "Session", agentDefs);
+  const handleCreate = useCallback(async (sessionName: string, agentDefs: AgentDef[], vocab: string) => {
+    const session = makeSession(sessionName || agentDefs[0]?.name || "Session", agentDefs, vocab);
     setSessions((prev) => [...prev, session]);
     setActiveId(session.id);
     setCreating(false);
@@ -537,6 +555,22 @@ export default function Home() {
     const ws = wsRefs.current[sessionId];
     if (ws?.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "set_model", agent_id: agentId, model_id: modelId }));
+    }
+  }, []);
+
+  const changeVocab = useCallback((sessionId: string, vocab: string) => {
+    setSessions((prev) => prev.map((s) => s.id === sessionId ? { ...s, vocab } : s));
+    const ws = wsRefs.current[sessionId];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "set_vocab", vocab }));
+    }
+  }, []);
+
+  const changeSttBackend = useCallback((sessionId: string, backend: string) => {
+    setSessions((prev) => prev.map((s) => s.id === sessionId ? { ...s, sttBackend: backend } : s));
+    const ws = wsRefs.current[sessionId];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "set_stt_backend", backend }));
     }
   }, []);
 
@@ -635,12 +669,14 @@ export default function Home() {
                       key={a.agent_id}
                       agent={a}
                       isActive={active.activeAgentId === a.agent_id}
+                      models={models}
                       onVoiceChange={(agentId, voice) => changeVoice(active.id, agentId, voice)}
                       onModelChange={(agentId, modelId) => changeModel(active.id, agentId, modelId)}
                     />
                   ))}
                 </div>
                 <ToolsBar tools={tools} />
+                <KeywordEditor value={active.vocab} onChange={(v) => changeVocab(active.id, v)} />
               </div>
             )}
 
@@ -669,7 +705,14 @@ export default function Home() {
 
             {/* Prompt */}
             {(isReady || active.state === "thinking" || active.state === "speaking") && (
-              <div className="shrink-0 border-t border-gray-800 px-6 py-4">
+              <div className="shrink-0 border-t border-gray-800 px-6 py-4 space-y-2">
+                <div className="flex justify-end">
+                  <SttBackendSelector
+                    value={active.sttBackend}
+                    options={sttBackends}
+                    onChange={(backend) => changeSttBackend(active.id, backend)}
+                  />
+                </div>
                 <PromptInput
                   onSubmit={(text) => sendPrompt(active.id, text)}
                   micState={active.micState}
@@ -720,5 +763,59 @@ function AgentIcon() {
       <circle cx="12" cy="8" r="4" />
       <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7" />
     </svg>
+  );
+}
+
+// Live ASR keyword editor — edits the session's vocab bias mid-conversation.
+// Debounced so we don't fire a set_vocab per keystroke; takes effect on the
+// next utterance (backend reads session.vocab_bias live).
+function KeywordEditor({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [text, setText] = useState(value);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => { setText(value); }, [value]);
+  const handle = (v: string) => {
+    setText(v);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => onChange(v), 500);
+  };
+  return (
+    <div className="flex items-center gap-2">
+      <span className="text-[11px] font-medium text-gray-500 uppercase tracking-wider shrink-0">Keywords</span>
+      <input
+        type="text"
+        value={text}
+        onChange={(e) => handle(e.target.value)}
+        placeholder="Add important words live — comma-separated (applies to the next utterance)"
+        className="flex-1 bg-gray-900 border border-gray-700 focus:border-indigo-500/60 rounded-lg px-3 py-1.5 text-xs text-gray-100 placeholder-gray-600 focus:outline-none transition-colors"
+      />
+    </div>
+  );
+}
+
+// STT backend toggle — session-level (one recognizer per session, shared by
+// every agent), unlike TTS model which is picked per-agent. Options come from
+// GET /stt_backends, never hardcoded here — see ModelInfo's comment in
+// AgentCard.tsx for why a hardcoded copy is the wrong pattern (it silently
+// goes stale the moment a new backend is added server-side). Switching takes
+// effect on the very next utterance; no restart needed.
+function SttBackendSelector({ value, options, onChange }:
+    { value: string; options: SttBackendInfo[]; onChange: (backend: string) => void }) {
+  if (options.length === 0) return null;
+  return (
+    <div className="flex items-center gap-2 shrink-0">
+      <span className="text-[11px] font-medium text-gray-500 uppercase tracking-wider">STT</span>
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        title="Speech-to-text backend for this session"
+        className="text-xs bg-gray-900 border border-gray-700 focus:border-indigo-500/60 rounded-lg px-2 py-1.5 text-gray-100 focus:outline-none transition-colors cursor-pointer"
+      >
+        {options.map((o) => (
+          <option key={o.id} value={o.id} disabled={!o.available} title={o.description}>
+            {o.label}{!o.available ? " (unavailable)" : ""}
+          </option>
+        ))}
+      </select>
+    </div>
   );
 }

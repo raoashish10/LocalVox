@@ -29,6 +29,13 @@ log = logging.getLogger(__name__)
 
 OUTPUT_SAMPLE_RATE = 24_000   # everything normalised to 24kHz for the frontend
 
+# Cartesia Sonic (cloud TTS) — a pluggable industry-standard backend alongside
+# the local Kokoro/Piper models, for benchmarking local vs. cloud. Only usable
+# when CARTESIA_API_KEY is set; the voice id is configurable via CARTESIA_VOICE_ID.
+CARTESIA_MODEL_ID = "sonic-2"
+CARTESIA_DEFAULT_VOICE = os.getenv("CARTESIA_VOICE_ID", "a0e99841-438c-4a64-b679-ae501e7d6091")
+CLOUD_TTS_MODELS = {"cartesia"}   # skipped in local warmup (no local weights; a cloud call)
+
 
 # ── model metadata (shown in UI) ─────────────────────────────────────────────
 
@@ -65,6 +72,15 @@ MODEL_META: dict[str, ModelMeta] = {
             {"id": "en_US-ryan-high",     "label": "Ryan (US)"},
             {"id": "en_US-lessac-medium", "label": "Lessac (US)"},
             {"id": "en_GB-alan-medium",   "label": "Alan (GB)"},
+        ],
+    ),
+    "cartesia": ModelMeta(
+        model_id="cartesia",
+        label="Cartesia Sonic (cloud)",
+        size_mb=0,
+        description="Industry-standard cloud TTS, ~90ms real-time. Needs CARTESIA_API_KEY.",
+        voices=[
+            {"id": CARTESIA_DEFAULT_VOICE, "label": "Sonic"},
         ],
     ),
 }
@@ -221,11 +237,79 @@ class PiperModel(TTSModel):
             yield chunk.audio_float_array.astype(np.float32)
 
 
+# ── Cartesia Sonic (cloud) ──────────────────────────────────────────────────────
+
+_cartesia_client = None
+_cartesia_lock = threading.Lock()
+
+
+def _get_cartesia():
+    global _cartesia_client
+    if _cartesia_client is None:
+        with _cartesia_lock:
+            if _cartesia_client is None:
+                key = os.environ.get("CARTESIA_API_KEY", "")
+                if not key:
+                    raise RuntimeError("CARTESIA_API_KEY not set — cannot use the Cartesia TTS backend")
+                from cartesia import Cartesia
+                stats = _load_stats["cartesia"]
+                t0 = time.perf_counter()
+                _cartesia_client = Cartesia(api_key=key)
+                stats.load_ms = (time.perf_counter() - t0) * 1000
+                stats.loaded = True
+                log.info(f"Cartesia client ready in {stats.load_ms:.0f}ms")
+    return _cartesia_client
+
+
+class CartesiaModel(TTSModel):
+    NATIVE_RATE = 24_000   # request raw f32 PCM at 24kHz — matches OUTPUT_SAMPLE_RATE, no resample
+
+    def _stream_native(self, text, voice, stop_event):
+        client = _get_cartesia()
+        # tts.bytes() BUFFERS THE ENTIRE SYNTHESIS before returning anything —
+        # measured 3.9s to first (and only) chunk for a two-sentence paragraph,
+        # which defeats the entire reason to use Cartesia (Sonic's real selling
+        # point is ~90ms streaming latency) and would make TTFA look artificially
+        # terrible. tts.sse() is the actual incremental endpoint: each `chunk`
+        # event carries raw PCM bytes in `.audio` as soon as that slice is ready
+        # (measured ~300ms to first event). The final event is a distinct
+        # TTSSSEDoneEvent with no `.audio` field, so gate on event.type == "chunk".
+        #
+        # MUST use the SDK's `with` support (context manager -> .close() ->
+        # response.close()) rather than plain `for event in client.tts.sse(...)`.
+        # The Stream object does `self._iterator = self.__stream__()` — a
+        # bound-method generator whose frame holds a reference back to `self`,
+        # i.e. a genuine reference cycle. Breaking out of a bare `for` loop early
+        # (via `return` on stop_event) only drops the loop's OWN reference; the
+        # cycle keeps the object (and its open httpx connection) alive until
+        # Python's cyclic GC eventually runs, which is not deterministic or
+        # immediate — measured zero close() calls even ms after an early return.
+        # On barge-in this would leave Cartesia's server generating and pushing
+        # audio into a socket nobody is reading, for an unbounded stretch of
+        # wall-clock time. `with` calls close() deterministically the instant we
+        # exit the block, for every exit path (return, break, or exception).
+        with client.tts.sse(
+            model_id=CARTESIA_MODEL_ID,
+            transcript=text,
+            voice={"mode": "id", "id": voice},
+            output_format={"container": "raw", "encoding": "pcm_f32le", "sample_rate": self.NATIVE_RATE},
+        ) as stream:
+            for event in stream:
+                if stop_event and stop_event.is_set():
+                    return
+                if event.type != "chunk" or not event.audio:
+                    continue
+                arr = np.frombuffer(event.audio, dtype="<f4")
+                if len(arr):
+                    yield arr
+
+
 # ── registry ──────────────────────────────────────────────────────────────────
 
 _model_instances: dict[str, TTSModel] = {
     "kokoro":    KokoroModel(),
     "piper":     PiperModel(),
+    "cartesia":  CartesiaModel(),
 }
 
 

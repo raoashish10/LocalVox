@@ -104,6 +104,7 @@ Run with:
 from __future__ import annotations
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -122,7 +123,7 @@ from pydantic import BaseModel
 from orchestrator import parse_session
 from agent_factory import create_agents, AgentConfig
 from session import MultiAgentSession, TurnEvent
-from tts import MODEL_META, get_model, default_voice, OUTPUT_SAMPLE_RATE as TTS_OUTPUT_RATE
+from tts import MODEL_META, get_model, default_voice, CLOUD_TTS_MODELS, OUTPUT_SAMPLE_RATE as TTS_OUTPUT_RATE
 from tools import TOOLS
 from vad import BargeInVAD, SAMPLE_RATE as VAD_SAMPLE_RATE
 import speaker_id
@@ -190,24 +191,54 @@ _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whispe
 BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
 
 # ── STT backend selection ────────────────────────────────────────────────────
-# "parakeet" (default): NVIDIA Parakeet TDT 0.6B v2 via parakeet-mlx, running on
-# the Apple GPU (MLX/Metal). Measured on this M2: ~370ms for a 0.5s barge-in
-# clip and ~600ms for a ~5s utterance (warm) — 3–4× faster than the Whisper
-# small.en CPU path it replaces, and it moves STT off the P-cores that VAD/TTS
-# need. Being a transducer, it emits *nothing* on silence/noise (verified: a 2s
-# silent buffer yields zero tokens), which structurally kills the "Thank you for
-# watching!" hallucination class the avg_logprob gate was fighting. It exposes
-# per-token confidence (used by the gate below) but has NO hotwords/prompt
-# biasing, so the per-session vocab bias is applied as a post-ASR fuzzy
-# correction instead (see _apply_vocab_correction).
-# "whisper": the previous faster-whisper small.en path, kept as a fallback
-# (set STT_BACKEND=whisper). Also used automatically if Parakeet fails to load.
-STT_BACKEND = os.getenv("STT_BACKEND", "parakeet").strip().lower()
-PARAKEET_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
-_parakeet_disabled = False   # flipped True if Parakeet load/transcribe fails → stick with Whisper
+# "whisper" (default): faster-whisper small.en, CPU (CTranslate2). ~1.2s for a
+# 0.5s clip / ~2.6s for a 5s utterance on this M2, and more prone to short-clip
+# hallucinations (guarded by the avg_logprob/no_speech gate + denylist), BUT it
+# biases the DECODER toward the session vocab via `hotwords` — so distinctive
+# terms like "Glidewell"/"BruxZir" are produced correctly at the source (2/2 on
+# the user's REAL voice — the only validation that matters here; see
+# "mlx-whisper" below). Truecased + punctuated.
+# "mlx-whisper": the SAME small.en acoustic model, on the M2 GPU (Metal/MLX) —
+# measured ~270ms warm vs faster-whisper's ~1.2-2.6s CPU, while keeping the exact
+# biasing mechanism already proven on the user's voice (here via `initial_prompt`,
+# Whisper's native context-conditioning — mechanically confirmed to recover
+# "BruxZir" the same way `hotwords` does). This is the fast-local slot Parakeet
+# (no biasing → 0/3 real) and sherpa-onnx zipformer (biasing, but a weaker
+# acoustic model → failed live) both failed at; both were removed. IMPORTANT:
+# only the user's live test on their real voice confirms this actually works —
+# synthetic `say`-generated clips passed zipformer's same test and it still
+# failed in real use, so a synthetic pass here is not sufficient evidence either.
+# "deepgram": Deepgram Nova (cloud) — a pluggable industry-standard backend for
+# benchmarking local vs. cloud. Streams to Deepgram's API with the session vocab
+# as native keyword boosting. Needs DEEPGRAM_API_KEY; falls back to Whisper.
+STT_BACKEND = os.getenv("STT_BACKEND", "whisper").strip().lower()
+DEEPGRAM_MODEL = "nova-2"
+MLX_WHISPER_MODEL = "mlx-community/whisper-small.en-mlx"
 
-def _stt_use_parakeet() -> bool:
-    return STT_BACKEND == "parakeet" and not _parakeet_disabled
+# On a failure we fall back to Whisper for that ONE utterance and cool down for
+# _BACKEND_COOLDOWN_SEC before retrying — NOT a permanent disable. A transient
+# failure (a network blip for Deepgram, a one-off decode error) permanently
+# pinning the session to Whisper for its whole remaining lifetime (with only one
+# easy-to-miss log line as evidence) was a real bug. A cooldown self-heals on the
+# next utterance once it's passed, while still avoiding hammering a backend
+# that's genuinely down (during an outage, each retry would otherwise cost up to
+# Deepgram's 15s timeout on every single barge-in). A load-time failure (missing
+# dep / failed model download) sets the cooldown to +inf — that won't self-heal.
+_BACKEND_COOLDOWN_SEC = 30.0
+_deepgram_cooldown_until = 0.0
+_mlx_whisper_cooldown_until = 0.0
+
+def _stt_backend_available(backend: str) -> bool:
+    """Whether a backend is actually usable right now — surfaced via GET
+    /stt_backends so the UI never offers an option that would just silently
+    fall back (the same class of bug the stale hardcoded TTS model list had)."""
+    if backend == "whisper":
+        return True   # always installed; the universal fallback
+    if backend == "mlx-whisper":
+        return _mlx_whisper_cooldown_until != float("inf")   # False only after a proven load failure
+    if backend == "deepgram":
+        return bool(os.environ.get("DEEPGRAM_API_KEY", ""))
+    return False
 
 WHISPER_MODEL = "small.en"          # NOTE: switched off distil-small.en specifically to enable
                                      # the per-session vocabulary bias (see build_vocab_bias /
@@ -240,24 +271,6 @@ def _get_whisper():
     return _whisper
 
 
-_parakeet = None
-_parakeet_lock = threading.Lock()
-
-def _get_parakeet():
-    # MUST be called on the _whisper_executor thread (see _warm_parakeet): MLX
-    # state is thread-local, so the model has to be loaded and used on one thread.
-    global _parakeet
-    if _parakeet is None:
-        with _parakeet_lock:
-            if _parakeet is None:
-                from parakeet_mlx import from_pretrained
-                log.info(f"Loading Parakeet {PARAKEET_MODEL}…")
-                t0 = time.perf_counter()
-                _parakeet = from_pretrained(PARAKEET_MODEL)   # bf16, ~1.2GB resident
-                log.info(f"Parakeet loaded in {(time.perf_counter()-t0)*1000:.0f}ms")
-    return _parakeet
-
-
 def _warm_models():
     """Load all TTS models + Whisper in background threads so they're ready on first request."""
     def _load_tts(model_id: str):
@@ -269,31 +282,20 @@ def _warm_models():
         except Exception as e:
             log.warning(f"[warmup] {model_id} failed: {e}")
 
-    def _warm_parakeet():
-        # Runs ON the STT executor thread — this is load-bearing, not incidental.
-        # MLX device/stream state is thread-local, so the model MUST be loaded on
-        # the same single thread every transcription later runs on, or inference
-        # dies with "There is no Stream(cpu, N) in current thread." _whisper_executor
-        # is a 1-worker pool (one persistent thread) that all four transcribe call
-        # sites already use, so loading here pins model + inference to one thread.
-        # The first inference also pays MLX kernel compilation (~10s cold vs ~0.4s
-        # warm), so warm with a real transcribe, not just a weight load.
-        import mlx.core as mx
-        model = _get_parakeet()
-        with model.transcribe_stream(context_size=(256, 256)) as s:
-            s.add_audio(mx.array(np.zeros(VAD_SAMPLE_RATE, dtype=np.float32)))
-            _ = s.result
-
     def _load_stt():
-        if STT_BACKEND == "parakeet":
+        if STT_BACKEND == "mlx-whisper":
             try:
-                _whisper_executor.submit(_warm_parakeet).result()
-                log.info("[warmup] parakeet ready")
+                _whisper_executor.submit(_transcribe_mlx_whisper,
+                                          np.zeros(VAD_SAMPLE_RATE, dtype=np.float32), "").result()
+                log.info("[warmup] mlx-whisper ready")
                 return
             except Exception as e:
-                global _parakeet_disabled
-                _parakeet_disabled = True
-                log.warning(f"[warmup] parakeet failed ({e}); falling back to Whisper")
+                # A WARMUP failure means the model/dep itself is broken (missing
+                # mlx-whisper, failed weight download) — won't self-heal by
+                # retrying in 30s, so disable for this process's lifetime.
+                global _mlx_whisper_cooldown_until
+                _mlx_whisper_cooldown_until = float("inf")
+                log.warning(f"[warmup] mlx-whisper failed ({e}); falling back to Whisper")
         try:
             _get_whisper()
             log.info("[warmup] whisper ready")
@@ -315,6 +317,8 @@ def _warm_models():
             log.warning(f"[warmup] speaker-id failed: {e}")
 
     for mid in MODEL_META:
+        if mid in CLOUD_TTS_MODELS:
+            continue   # cloud backend (Cartesia) — no local weights to warm, and warming = a paid call
         threading.Thread(target=_load_tts, args=(mid,), daemon=True, name=f"warmup-{mid}").start()
     threading.Thread(target=_load_stt, daemon=True, name="warmup-stt").start()
     threading.Thread(target=_load_vad, daemon=True, name="warmup-vad").start()
@@ -352,37 +356,50 @@ _BIAS_STOPWORDS = {
 _BIAS_MAX_CHARS = 400   # keep well under Whisper's practical hotwords token budget
 
 
-def build_vocab_bias(agents) -> str:
-    """Extract a domain-vocabulary bias string from a session's agent personas
-    (and names) so Whisper can be steered toward context-specific proper nouns
-    it would otherwise mis-transcribe (e.g. "Glidewell Dental").
+def build_vocab_bias(agents, extra_terms: list[str] | None = None) -> str:
+    """Build a domain-vocabulary bias string for a session's ASR calls so the
+    recognizer is steered toward context-specific proper nouns it would
+    otherwise mis-transcribe (e.g. "Glidewell Dental").
 
-    Heuristic: pull capitalized word sequences (single or multi-word) out of
-    each agent's name + persona, drop position-only capitalizations (sentence
-    starts like "You"/"Here", via a stopword filter), dedupe preserving order,
-    and cap total length to stay within Whisper's practical prompt budget.
+    Two sources, merged in priority order:
+      1. ``extra_terms`` — words the USER supplied (plus any Exa-discovered
+         nouns, see _exa_vocab_terms). Placed FIRST so they survive the length
+         cap and take precedence, and kept verbatim — they skip the
+         capitalization/stopword filter since they were given explicitly, not
+         scraped.
+      2. Auto-extracted from each agent's name + persona — runs of Capitalized
+         words (single or multi-word), minus position-only capitalizations
+         (sentence starts like "You"/"Here", via a stopword filter).
+    Deduped preserving order, capped to Whisper's practical prompt budget.
     Returns "" when nothing useful is found — callers then behave exactly as
     before (no bias)."""
     terms: list[str] = []
     seen: set[str] = set()
+
+    def _add(phrase: str) -> None:
+        phrase = " ".join(phrase.split())   # normalize internal whitespace
+        key = phrase.lower()
+        if phrase and key not in seen:
+            seen.add(key)
+            terms.append(phrase)
+
+    for t in (extra_terms or []):
+        _add(t)
+
     for agent in agents or []:
         blob = f"{getattr(agent, 'name', '')}. {getattr(agent, 'persona', '')}"
         # Runs of Capitalized words, allowing possessives and internal
         # connectors so multi-word proper nouns survive intact
         # (e.g. "Glidewell Dental", "BruxZir").
         for match in re.findall(r"[A-Z][A-Za-z0-9]*(?:['’]s|[\s&/-]+[A-Z][A-Za-z0-9]*)*", blob):
-            phrase = " ".join(match.split())   # normalize internal whitespace
+            phrase = " ".join(match.split())
             words = phrase.split()
             # A lone capitalized token is only kept if it isn't a common word
             # capitalized by position; multi-word phrases are almost always
             # genuine proper nouns, so keep those as-is.
             if len(words) == 1 and words[0].lower().rstrip("’'s") in _BIAS_STOPWORDS:
                 continue
-            key = phrase.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            terms.append(phrase)
+            _add(phrase)
 
     bias = ", ".join(terms)
     if len(bias) > _BIAS_MAX_CHARS:
@@ -390,105 +407,189 @@ def build_vocab_bias(agents) -> str:
     return bias
 
 
-# Parakeet has no hotwords/prompt biasing, so the per-session vocab bias is
-# applied AFTER decoding: for each canonical term, slide a same-length word
-# window over the transcript and, when it's a close-but-not-exact fuzzy match,
-# rewrite it to the canonical form. This recovers the "Bruxzer"→"BruxZir",
-# "glidewell dental"→"Glidewell Dental" corrections the Whisper `hotwords` path
-# gave, and — unlike hotwords — it can never steer the decoder into inventing a
-# bias term that wasn't spoken (it only rewrites something already transcribed).
-_VOCAB_FUZZY_THRESHOLD = 85   # rapidfuzz ratio (0-100); below this we leave the transcript alone
+def _exa_vocab_terms(seed_terms: list[str]) -> list[str]:
+    """Best-effort vocabulary enrichment: web-search the user's own vocab words
+    (via Exa) and pull domain nouns/proper-nouns out of the results, so the ASR
+    bias also covers terms the user didn't type but that surround their topic
+    (e.g. typing "Glidewell veneers" surfaces "Vivaneer", "BruxZir", "zirconia").
 
-def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB_FUZZY_THRESHOLD) -> str:
-    if not text or not terms:
-        return text
-    from rapidfuzz import fuzz
-    words = text.split()
-    lower = [w.strip(".,!?;:'\"").lower() for w in words]
-    for term in terms:
-        if len(term) < 4:       # too short — fuzzy-matches too eagerly
-            continue
-        tw = term.split()
-        n = len(tw)
-        term_lc = term.lower()
-        i = 0
-        while i + n <= len(words):
-            last = words[i + n - 1]
-            trailing = last[len(last.rstrip(".,!?;:")):]   # trailing punctuation, if any
-            current = words[i:i + n - 1] + [last[:len(last) - len(trailing)]]
-            if current == tw:                # already canonical (case-sensitive) — leave it
-                i += n
-                continue
-            if fuzz.ratio(" ".join(lower[i:i + n]), term_lc) >= threshold:
-                words[i:i + n] = tw
-                words[i + n - 1] += trailing  # restore the window's trailing punctuation
-                lower[i:i + n] = [w.lower() for w in tw]
-                i += n
-            else:
-                i += 1
-    return " ".join(words)
+    Fully optional and non-blocking to correctness: returns [] when there's no
+    EXA_API_KEY / ANTHROPIC_API_KEY, no seed terms, or on any failure — the
+    session just falls back to the user's typed terms + persona extraction. Runs
+    once at session start (see start_session), off the event loop."""
+    seed = ", ".join(t for t in seed_terms if t).strip()
+    exa_key = os.environ.get("EXA_API_KEY", "")
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not seed or not exa_key or not anthropic_key:
+        return []
 
+    # 1. Exa search on the user's seed terms → concatenated result text.
+    try:
+        from tools import _http_post
+        raw = _http_post(
+            "https://api.exa.ai/search",
+            {"query": seed, "numResults": 5, "contents": {"text": {"maxCharacters": 500}}},
+            headers={"x-api-key": exa_key},
+        )
+        results = json.loads(raw).get("results", [])
+        corpus = " ".join(f"{r.get('title', '')} {(r.get('text') or '')}" for r in results).strip()
+    except Exception as e:
+        log.warning(f"[vocab] Exa enrichment search failed: {e}")
+        return []
+    if not corpus:
+        return []
 
-# Parakeet confidence gate. It emits nothing on silence, so the empty-token case
-# below is the common reject; these thresholds are a secondary guard against
-# low-confidence garble (e.g. a clipped onset). Placeholders — recalibrate by
-# replaying saved barge-in clips that previously produced hallucinations.
-_PARAKEET_MEAN_CONF_FLOOR = 0.55
-_PARAKEET_SHORT_TOKEN_MAX = 3     # "short utterance" = ≤ this many tokens
-_PARAKEET_SHORT_MIN_CONF = 0.35   # a short clip needs at least this on its weakest token
-_PARAKEET_DENYLIST_CONF_CEIL = 0.75
-
-
-def _transcribe_parakeet(audio: np.ndarray, hotwords: str = "") -> str:
-    """Transcribe with Parakeet TDT (MLX). Rejects likely garble via per-token
-    confidence rather than Whisper's no_speech/logprob/compression signals, then
-    applies the vocab bias as a post-ASR fuzzy correction (no hotwords support)."""
-    import mlx.core as mx
-    model = _get_parakeet()
-    with model.transcribe_stream(context_size=(256, 256)) as s:
-        s.add_audio(mx.array(audio))
-        result = s.result
-
-    tokens = [tk for sent in result.sentences for tk in sent.tokens]
-    if not tokens:
-        return ""   # transducer emits nothing on silence/noise — the common reject
-    text = result.text.strip()
-    confs = [tk.confidence for tk in tokens]
-    mean_conf = sum(confs) / len(confs)
-    min_conf = min(confs)
-
-    if mean_conf < _PARAKEET_MEAN_CONF_FLOOR:
-        log.info(f"[parakeet] rejected (mean_conf={mean_conf:.2f}): {text!r}")
-        return ""
-    if len(tokens) <= _PARAKEET_SHORT_TOKEN_MAX and min_conf < _PARAKEET_SHORT_MIN_CONF:
-        log.info(f"[parakeet] rejected (short, min_conf={min_conf:.2f}): {text!r}")
-        return ""
-    if text.lower().strip(" .!?") in _HALLUCINATION_DENYLIST and mean_conf < _PARAKEET_DENYLIST_CONF_CEIL:
-        log.info(f"[parakeet] rejected (denylist, mean_conf={mean_conf:.2f}): {text!r}")
-        return ""
-
-    terms = [t for t in hotwords.split(", ") if t] if hotwords else []
-    return _apply_vocab_correction(text, terms)
+    # 2. Haiku pulls the speech-relevant nouns/proper-nouns out of that text.
+    try:
+        from anthropic import Anthropic
+        client = Anthropic(api_key=anthropic_key)
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=200,
+            system=(
+                "You extract vocabulary for a speech recognizer. From the provided web-search text "
+                "about the user's topic, list the domain-specific proper nouns, brand and product "
+                "names, and technical jargon a speech-to-text system should be biased toward. Only "
+                "include terms that actually appear in the text. Return them as a single "
+                "comma-separated line, nothing else. No more than 25 terms."
+            ),
+            messages=[{"role": "user", "content": f"Topic: {seed}\n\nText:\n{corpus[:2500]}"}],
+        )
+        line = resp.content[0].text.strip()
+        found = [t.strip() for t in line.split(",") if t.strip()]
+        log.info(f"[vocab] Exa+LLM enrichment for {seed!r} → {found}")
+        return found
+    except Exception as e:
+        log.warning(f"[vocab] vocab-term extraction failed: {e}")
+        return []
 
 
-def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "") -> str:
+_VOCAB_MIN_TERM_LEN = 4   # a bias term shorter than this is too short/generic to safely
+                          # boost (Deepgram decode-time) — see use site for the reproduced
+                          # failure this guards against
+
+
+def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "", backend: str = "") -> str:
     """Transcribe raw float32 PCM (16kHz mono) buffered from the barge-in mic
-    stream. Dispatches to the active STT backend (see STT_BACKEND): Parakeet by
-    default, Whisper as fallback. ``hotwords`` is the per-session vocab bias (see
-    build_vocab_bias) — fed to Whisper's ``hotwords`` param, or applied as a
-    post-ASR fuzzy correction under Parakeet. Both backends reject likely
-    hallucinations before returning."""
+    stream. Dispatches to ``backend`` (whisper/mlx-whisper/deepgram) — defaults
+    to the process-wide STT_BACKEND when not given (e.g. the /transcribe REST
+    endpoint, which has no per-session backend to read). Every WS call site
+    passes session.stt_backend instead, so each session can pick its own backend
+    independently and change it live (see "set_stt_backend"). ``hotwords`` is the
+    per-session vocab bias (see build_vocab_bias) — fed to Whisper's ``hotwords``,
+    mlx-whisper's ``initial_prompt``, and Deepgram's keyword boosting (all
+    decode-time biasing). A mlx-whisper/Deepgram failure falls back to local
+    Whisper. All backends reject likely hallucinations."""
+    global _deepgram_cooldown_until, _mlx_whisper_cooldown_until
+    backend = (backend or STT_BACKEND).strip().lower()
     audio = np.frombuffer(pcm_bytes, dtype=np.float32)
     if len(audio) < VAD_SAMPLE_RATE * 0.2:
         return ""   # too short to be a real utterance
-    if _stt_use_parakeet():
+    if backend == "deepgram" and time.monotonic() >= _deepgram_cooldown_until:
         try:
-            return _transcribe_parakeet(audio, hotwords)
+            return _transcribe_deepgram(audio, hotwords)
         except Exception as e:
-            global _parakeet_disabled
-            _parakeet_disabled = True
-            log.warning(f"[parakeet] transcribe failed ({e}); falling back to Whisper")
+            _deepgram_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
+            log.warning(f"[deepgram] call failed ({e}); using Whisper for this utterance, "
+                        f"retrying Deepgram in {_BACKEND_COOLDOWN_SEC:.0f}s")
+    if backend == "mlx-whisper" and time.monotonic() >= _mlx_whisper_cooldown_until:
+        try:
+            return _transcribe_mlx_whisper(audio, hotwords)
+        except Exception as e:
+            _mlx_whisper_cooldown_until = time.monotonic() + _BACKEND_COOLDOWN_SEC
+            log.warning(f"[mlx-whisper] call failed ({e}); using Whisper (CPU) for this utterance, "
+                        f"retrying mlx-whisper in {_BACKEND_COOLDOWN_SEC:.0f}s")
     return _transcribe_whisper(audio, hotwords)
+
+
+def _transcribe_deepgram(audio: np.ndarray, hotwords: str = "") -> str:
+    """Deepgram Nova (cloud). Sends the buffered utterance as WAV with the session
+    vocab as keyword boosting (server-side decode-time biasing). Rejects likely
+    junk via Deepgram's confidence score + the shared denylist. Raises on any
+    transport/auth error so the dispatcher can fall back to Whisper."""
+    import io, wave, urllib.request, urllib.parse
+    key = os.environ.get("DEEPGRAM_API_KEY", "")
+    if not key:
+        raise RuntimeError("DEEPGRAM_API_KEY not set")
+
+    # float32 [-1,1] → 16-bit PCM WAV (what Deepgram's pre-recorded endpoint wants)
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(VAD_SAMPLE_RATE)
+        w.writeframes(pcm16)
+
+    params = [("model", DEEPGRAM_MODEL), ("language", "en"),
+              ("smart_format", "true"), ("punctuate", "true")]
+    # Keyword boosting: one &keywords=term:boost per bias term (boost 2 = moderate).
+    # Short/generic terms are excluded — reproduced live: boosting the auto-
+    # extracted "CE" (from an "online CE courses" persona) made Deepgram
+    # transcribe an isolated "Products." utterance as "CE." outright, while the
+    # exact same audio came back correct with every other bias term applied and
+    # "CE" removed. A short, common-sounding term gets enough of a decode-time
+    # probability boost to hijack unrelated audio that only vaguely rhymes with
+    # it.
+    for term in (t for t in hotwords.split(", ") if t) if hotwords else []:
+        if len(term) < _VOCAB_MIN_TERM_LEN:
+            continue
+        params.append(("keywords", f"{term}:2"))
+    url = "https://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, data=buf.getvalue(), method="POST",
+        headers={"Authorization": f"Token {key}", "Content-Type": "audio/wav"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        result = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    alt = result["results"]["channels"][0]["alternatives"][0]
+    text = alt.get("transcript", "").strip()
+    conf = alt.get("confidence", 1.0)
+    if not text:
+        return ""
+    if conf < 0.5:
+        log.info(f"[deepgram] rejected (confidence={conf:.2f}): {text!r}")
+        return ""
+    if text.lower().strip(" .!?") in _HALLUCINATION_DENYLIST and conf < 0.8:
+        log.info(f"[deepgram] rejected (denylist, confidence={conf:.2f}): {text!r}")
+        return ""
+    return text
+
+
+def _transcribe_mlx_whisper(audio: np.ndarray, hotwords: str = "") -> str:
+    """The same small.en Whisper acoustic model as _transcribe_whisper, on the M2
+    GPU via MLX — measured ~270ms warm vs ~1.2-2.6s on the CPU path. No dedicated
+    ``hotwords`` param in this runtime (that's CTranslate2-specific); biases via
+    ``initial_prompt`` instead, Whisper's native context-conditioning — mechanically
+    confirmed to recover an out-of-vocabulary term the same way hotwords does.
+    Same gate as _transcribe_whisper (segment fields are identical: avg_logprob,
+    no_speech_prob, compression_ratio)."""
+    import mlx_whisper
+    result = mlx_whisper.transcribe(
+        audio, path_or_hf_repo=MLX_WHISPER_MODEL, language="en",
+        condition_on_previous_text=False, initial_prompt=hotwords or None,
+    )
+    segments = result.get("segments", [])
+    if not segments:
+        return ""
+
+    text = " ".join(s["text"].strip() for s in segments).strip()
+    avg_no_speech = sum(s["no_speech_prob"] for s in segments) / len(segments)
+    avg_logprob = sum(s["avg_logprob"] for s in segments) / len(segments)
+    max_compression = max(s["compression_ratio"] for s in segments)
+
+    if avg_no_speech > 0.6:
+        log.info(f"[mlx-whisper] rejected (no_speech_prob={avg_no_speech:.2f}): {text!r}")
+        return ""
+    if avg_logprob < -1.0:
+        log.info(f"[mlx-whisper] rejected (avg_logprob={avg_logprob:.2f}): {text!r}")
+        return ""
+    if max_compression > 2.4:
+        log.info(f"[mlx-whisper] rejected (compression_ratio={max_compression:.2f}): {text!r}")
+        return ""
+    if text.lower().strip(" .!?") in _HALLUCINATION_DENYLIST:
+        if avg_no_speech > _DENYLIST_NO_SPEECH_FLOOR or avg_logprob < _DENYLIST_LOGPROB_CEILING:
+            log.info(f"[mlx-whisper] rejected (denylist, no_speech={avg_no_speech:.2f}, "
+                      f"logprob={avg_logprob:.2f}): {text!r}")
+            return ""
+    return text
 
 
 def _transcribe_whisper(audio: np.ndarray, hotwords: str = "") -> str:
@@ -552,11 +653,20 @@ class StartRequest(BaseModel):
     # Orchestrator (LLM) path is removed — personas are always user-defined.
     agents: list[AgentDef]
     session_name: str = ""
+    # Optional user-supplied ASR vocabulary — important words/proper nouns the
+    # recognizer should be biased toward (comma/newline separated). Augments the
+    # auto-extraction from personas, and seeds Exa enrichment. "" = auto only.
+    vocab: str = ""
+    # Optional per-session STT backend override ("whisper"/"deepgram").
+    # "" = use the process-wide STT_BACKEND default (see GET /stt_backends for
+    # what's actually available). Also changeable live via "set_stt_backend".
+    stt_backend: str = ""
 
 
 class StartResponse(BaseModel):
     session_id: str
     agents: list[dict]
+    stt_backend: str
 
 
 @app.get("/models")
@@ -570,6 +680,23 @@ async def list_models():
             "voices":      meta.voices,
         }
         for meta in MODEL_META.values()
+    ]
+
+
+@app.get("/stt_backends")
+async def list_stt_backends():
+    """Which STT backends exist AND are actually usable right now (a real
+    dependency/API-key check, not a hardcoded list — the earlier TTS model
+    dropdown went stale for exactly this reason: a frontend copy that never
+    matched what the backend could actually do)."""
+    options = [
+        ("whisper",     "Whisper (local, CPU)",  "faster-whisper small.en — hotword biasing, truecased + punctuated, ~1.2s"),
+        ("mlx-whisper", "Whisper (local, GPU)",  "Same model on the M2 GPU (MLX) — ~270ms, same biasing via initial_prompt"),
+        ("deepgram",    "Deepgram (cloud)",      "Cloud ASR with native keyword boosting. Needs DEEPGRAM_API_KEY."),
+    ]
+    return [
+        {"id": bid, "label": label, "description": desc, "available": _stt_backend_available(bid)}
+        for bid, label, desc in options
     ]
 
 
@@ -617,9 +744,31 @@ async def start_session(req: StartRequest):
     agent_defs = [{"name": a.name, "persona": a.persona} for a in req.agents]
     agents = create_agents(agent_defs)
     session_id = str(uuid.uuid4())[:8]
-    _sessions[session_id] = MultiAgentSession(agents=agents)
-    log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}")
-    return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents])
+    session = MultiAgentSession(agents=agents)
+
+    # "" -> the process-wide default; an explicit choice ("deepgram")
+    # is honored as-is even if not currently available — _transcribe_pcm_f32's
+    # own cooldown/fallback handles that gracefully per-utterance rather than
+    # rejecting the choice here.
+    session.stt_backend = (req.stt_backend or STT_BACKEND).strip().lower()
+
+    # Resolve the ASR vocab bias ONCE here (network-bound: Exa + LLM), off the
+    # event loop. Keep the user's typed terms and the Exa-discovered terms SPLIT
+    # so a later live edit (set_vocab) can replace the user's part while keeping
+    # what Exa found at start.
+    session.user_vocab = [t.strip() for t in re.split(r"[,\n]", req.vocab) if t.strip()]
+    if session.user_vocab:
+        session.exa_vocab = await asyncio.get_event_loop().run_in_executor(
+            None, _exa_vocab_terms, session.user_vocab
+        )
+    session.vocab_bias = build_vocab_bias(agents, extra_terms=session.user_vocab + session.exa_vocab)
+
+    _sessions[session_id] = session
+    log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}, stt_backend={session.stt_backend!r}")
+    if session.vocab_bias:
+        log.info(f"[session {session_id}] ASR vocab bias: {session.vocab_bias!r}")
+    return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents],
+                          stt_backend=session.stt_backend)
 
 
 @app.websocket("/session/{session_id}/stream")
@@ -636,14 +785,15 @@ async def stream_session(websocket: WebSocket, session_id: str):
     vad = BargeInVAD()
     dictation_vad = BargeInVAD()   # separate hysteresis state from the barge-in `vad` above
 
-    # Domain-vocabulary bias for this session's Whisper calls — built once here
-    # (not per frame) from the agents' names + personas, then passed as hotwords
-    # into every _transcribe_pcm_f32 call below so context-specific proper nouns
-    # (e.g. "Glidewell Dental") transcribe correctly. "" when nothing extractable,
-    # which leaves transcription behavior unchanged.
-    vocab_bias = build_vocab_bias(session.agents)
-    if vocab_bias:
-        log.info(f"[session {session_id}] ASR vocab bias: {vocab_bias!r}")
+    # Domain-vocabulary bias for this session's ASR calls — resolved at
+    # /session/start (user's words + Exa-discovered nouns + persona extraction;
+    # see start_session / build_vocab_bias). Every transcribe call below reads
+    # session.vocab_bias LIVE (not a captured copy), so a "set_vocab" message can
+    # edit the keywords mid-session and take effect on the very next utterance.
+    if not session.vocab_bias:
+        session.vocab_bias = build_vocab_bias(session.agents)   # pre-existing session fallback
+    if session.vocab_bias:
+        log.info(f"[session {session_id}] ASR vocab bias: {session.vocab_bias!r}")
 
     # Turn lifecycle: each turn (routing + all agents' text/TTS) runs as its own
     # background task so this handler's receive loop stays free to read
@@ -953,7 +1103,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                         nonlocal barge_in_partial_inflight
                         try:
                             text = await asyncio.wait_for(
-                                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias),
+                                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias, session.stt_backend),
                                 timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
                             )
                             if text.strip():
@@ -1042,7 +1192,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
 
         try:
             transcript = await asyncio.wait_for(
-                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias),
+                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend),
                 timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
             )
         except asyncio.TimeoutError:
@@ -1096,7 +1246,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         dictation_active = False
         pcm = bytes(dictation_buffer)
         dictation_buffer = bytearray()
-        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, vocab_bias)
+        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend)
         log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
         await _safe_send({"type": "dictation_result", "text": text})
 
@@ -1130,7 +1280,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
         async def _run_partial():
             nonlocal dictation_partial_inflight
             try:
-                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, vocab_bias)
+                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias, session.stt_backend)
                 if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
                     await websocket.send_json({"type": "partial_transcript", "text": text})
             except Exception as e:
@@ -1167,6 +1317,26 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 session.update_voice(data.get("agent_id", ""), data.get("voice", ""))
             elif msg_type == "set_model":
                 session.update_model(data.get("agent_id", ""), data.get("model_id", ""))
+            elif msg_type == "set_vocab":
+                # Live keyword edit: replace the user's terms, keep the Exa-
+                # discovered ones from session start, rebuild the bias. Instant
+                # (no network) — effective on the next utterance since transcribe
+                # reads session.vocab_bias live. Ack back so the UI can show what
+                # is actually active (user terms + Exa + persona extraction).
+                session.user_vocab = [t.strip() for t in re.split(r"[,\n]", data.get("vocab", "")) if t.strip()]
+                session.vocab_bias = build_vocab_bias(
+                    session.agents, extra_terms=session.user_vocab + session.exa_vocab
+                )
+                log.info(f"[session {session_id}] vocab updated live: {session.vocab_bias!r}")
+                await websocket.send_json({"type": "vocab_updated", "vocab_bias": session.vocab_bias})
+            elif msg_type == "set_stt_backend":
+                # Live STT backend switch — session.stt_backend is read fresh on
+                # every _transcribe_pcm_f32 call, so this takes effect starting
+                # with the very next utterance. No restart, no other session
+                # affected (each session picks its own backend independently).
+                session.stt_backend = data.get("backend", session.stt_backend).strip().lower()
+                log.info(f"[session {session_id}] STT backend changed to {session.stt_backend!r}")
+                await websocket.send_json({"type": "stt_backend_updated", "backend": session.stt_backend})
             elif msg_type == "interrupt":
                 session.interrupt()
     except WebSocketDisconnect:

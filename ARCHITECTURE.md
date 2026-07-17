@@ -3,13 +3,17 @@
 LocalVox is a local-first, multi-agent voice assistant: a browser mic feeds a
 FastAPI/WebSocket backend that runs speech detection, transcription,
 LLM reasoning, and text-to-speech synthesis, and streams audio back with the
-LLM still generating — no cloud STT/TTS APIs in the loop. The focus is
+LLM still generating. Local inference is the default and the differentiator
+(faster-whisper/mlx-whisper for STT, Kokoro/Piper for TTS — no network hop),
+but STT and TTS are both pluggable per session down to a cloud backend
+(Deepgram, Cartesia) specifically so local-vs-cloud latency and accuracy can
+be benchmarked head-to-head rather than asserted. The focus throughout is
 inference-path latency and correctness under real conversational conditions
-(interruptions, background noise, multiple speakers), not just a chat UI with
-a mic bolted on.
+(interruptions, background noise, multiple speakers, mis-transcribed brand
+vocabulary), not just a chat UI with a mic bolted on.
 
-Stack: FastAPI + WebSocket · LangGraph + Claude Haiku · faster-whisper ·
-Kokoro / Piper · Silero VAD · Resemblyzer · Next.js.
+Stack: FastAPI + WebSocket · LangGraph + Claude Haiku · faster-whisper / mlx-whisper /
+Deepgram · Kokoro / Piper / Cartesia · Silero VAD · Resemblyzer · Next.js.
 
 ---
 
@@ -17,22 +21,22 @@ Kokoro / Piper · Silero VAD · Resemblyzer · Next.js.
 
 ```
  Browser (dashboard/)                          Backend (voice_agent/)
-┌───────────────────────┐                     ┌───────────────────────────────────┐
-│  mic (always-on tap)   │──mic_frame (16kHz)─▶│  Silero VAD (vad.py)              │
-│  + push-to-talk mic    │  dictation_frame    │   speech onset / offset            │
-│                        │                     │        │                          │
-│  <speaker> playback    │◀── audio_chunk ─────│  faster-whisper (distil-small.en) │
-│  (Web Audio, scheduled)│    text_chunk        │   + hallucination gate            │
-│                        │    turn_text         │   + speaker verification          │
-│  message feed          │    partial_transcript│        │                          │
-│  (text synced to audio)│    user_transcript   │  router.py (LLM / fast path)      │
-└───────────────────────┘                     │        │                          │
-                                               │  LangGraph agent (agent.py)       │
-                                               │   Claude Haiku, streamed           │
-                                               │        │                          │
-                                               │  TTS (tts.py): Kokoro/Piper,       │
-                                               │   streamed                         │
-                                               └───────────────────────────────────┘
+┌───────────────────────┐                      ┌────────────────────────────────────────────┐
+│ mic (always-on tap)   │──mic_frame (16kHz)─▶ │ Silero VAD (vad.py)                        │
+│ + push-to-talk mic    │  dictation_frame     │  speech onset / offset                     │
+│                       │                      │      │                                     │
+│ <speaker> playback    │◀── audio_chunk ───── │ STT: whisper / mlx-whisper / deepgram      │
+│ (Web Audio, scheduled)│    text_chunk        │  + vocab-bias hotwords + hallucination gate│
+│                       │    turn_text         │  + speaker verification                    │
+│ message feed          │    partial_transcript│      │                                     │
+│ (text synced to audio)│    user_transcript   │ router.py: query rewrite → LLM routing     │
+└───────────────────────┘                      │      │                                     │
+                                               │ LangGraph agent (agent.py)                 │
+                                               │  Claude Haiku, streamed + shared memory    │
+                                               │      │                                     │
+                                               │ TTS (tts.py): Kokoro / Piper / Cartesia,   │
+                                               │  streamed                                  │
+                                               └────────────────────────────────────────────┘
 ```
 
 One WebSocket per session (`/session/{id}/stream`) carries everything:
@@ -82,27 +86,84 @@ playing.
 Real hands-free listening surfaces failure modes a push-to-talk demo never
 hits:
 
-- **Whisper hallucination gate** (`server.py`, `_transcribe_pcm_f32`). Fed a
-  near-silent or noisy buffer, Whisper doesn't reliably return nothing — it
-  can produce a short, fluent, *confident-sounding* phrase nobody said
-  ("thank you", "you", "bye"), because those exact phrases are extremely
-  common in its training data (video outros, etc.). Segment-level confidence
-  (`avg_logprob`, `no_speech_prob`, `compression_ratio`) catches most of it,
-  but a denylist of these specific phrases catches the rest — gated on a
-  *softer* secondary confidence threshold so a genuinely-spoken "thank you"
-  isn't swallowed identically to a hallucinated one.
-- **Dedicated executor for Whisper.** Transcription is CPU-bound and can hold
-  a worker for 1s+. Running it on the same executor as real-time VAD frame
-  processing let bursty transcription starve VAD, causing barge-in detection
-  to lag or miss entirely. A single-worker `ThreadPoolExecutor` isolates
-  Whisper from the real-time control path; VAD itself runs inline on the
-  event loop (Silero ONNX on a 32ms frame is sub-millisecond — cheaper than
-  the thread-hop it'd otherwise pay).
+- **Hallucination gate, every backend.** Fed a near-silent or noisy buffer,
+  Whisper-family models don't reliably return nothing — they can produce a
+  short, fluent, *confident-sounding* phrase nobody said ("thank you", "you",
+  "bye"), because those exact phrases are extremely common in training data
+  (video outros, etc.). Segment-level confidence (`avg_logprob`,
+  `no_speech_prob`, `compression_ratio`) catches most of it, but a denylist
+  of these specific phrases catches the rest — gated on a *softer* secondary
+  confidence threshold so a genuinely-spoken "thank you" isn't swallowed
+  identically to a hallucinated one. Deepgram uses its own `confidence`
+  score against the same denylist instead.
+- **Dedicated executor for STT.** Transcription can hold a worker for 1s+
+  (longer over the network, for Deepgram). Running it on the same executor
+  as real-time VAD frame processing let bursty transcription starve VAD,
+  causing barge-in detection to lag or miss entirely. A single-worker
+  `ThreadPoolExecutor` isolates STT from the real-time control path; VAD
+  itself runs inline on the event loop (Silero ONNX on a 32ms frame is
+  sub-millisecond — cheaper than the thread-hop it'd otherwise pay).
 - **Live partial transcripts everywhere.** Both manual dictation and
   hands-free/barge-in speech re-transcribe their growing audio buffer every
   ~800ms and stream back `partial_transcript`, so the input mirrors speech
   live instead of only showing text once the utterance ends — the same
   rolling-buffer approach applied uniformly across both input paths.
+
+### Pluggable STT backends, chosen per session
+
+`server.py`'s `_transcribe_pcm_f32` dispatches to whichever backend
+`session.stt_backend` names, changeable live mid-session via a `set_stt_backend`
+WebSocket message (no restart) — each session can run a different backend
+independently, which is what makes local-vs-cloud A/B comparison possible at
+all:
+
+| Backend | Where it runs | Decode-time biasing |
+|---|---|---|
+| `whisper` (default) | faster-whisper small.en, CPU | `hotwords` param |
+| `mlx-whisper` | same small.en model, M2 GPU (Metal/MLX), ~270ms warm vs. ~1.2–2.6s on CPU | `initial_prompt` |
+| `deepgram` | cloud (Deepgram Nova) | native keyword boosting |
+
+A backend failure (network blip, a bad decode) falls back to Whisper for
+*that one utterance* and starts a 30s cooldown before retrying the real
+backend — not a permanent disable. An earlier version disabled a backend
+forever after a single transient failure, silently pinning a session to
+Whisper for its whole remaining lifetime; a load-time failure (missing
+dependency, failed model download) still disables permanently, since that
+kind of failure won't self-heal. `GET /stt_backends` reports which backends
+are actually usable right now (dependency/API-key checked live) rather than
+a hardcoded list the UI could go stale against.
+
+### Vocab bias — steering ASR toward domain vocabulary
+
+Branded or invented terms ("BruxZir", "Glidewell") are exactly what a general
+ASR model mis-transcribes. `build_vocab_bias` (`server.py`) assembles a
+per-session bias string from three sources, merged in priority order: the
+user's own typed "important words," Exa-search-discovered related terms
+seeded from those words (`_exa_vocab_terms` — one web search + an LLM pass to
+extract domain nouns), and proper nouns auto-extracted from the agents'
+personas. That string is fed to whichever backend is active as its own
+decode-time biasing mechanism (`hotwords` / `initial_prompt` / keyword
+boosting) — this only works if the *decoder* sees the bias before committing
+to text, not after.
+
+Two things learned by testing on real speech, not synthetic clips:
+
+- **Biasing only helps if the acoustic model is strong enough to bridge to
+  the user's real pronunciation.** Parakeet (an earlier STT backend) had no
+  biasing mechanism at all and never recovered a branded term on the user's
+  voice (0/3 live). sherpa-onnx zipformer *did* support hotwords and passed
+  synthetic `say`-generated test clips, but its weaker acoustic model failed
+  the same term live — a false signal from synthetic validation that cost a
+  full swap-and-revert cycle. Only backends built on the Whisper acoustic
+  model (`whisper`, `mlx-whisper`) and Deepgram have recovered branded terms
+  on the user's actual voice. **Synthetic test clips are not sufficient
+  validation for ASR changes in this project — only live testing is.**
+- **Short/generic bias terms backfire.** Boosting a 2–4 character or
+  common-word term (e.g. "CE") gives the decoder enough of a probability
+  nudge to hijack unrelated audio that only vaguely resembles it — reproduced
+  live: boosting "CE" made Deepgram transcribe an isolated "Products." as
+  "CE." outright. `_VOCAB_MIN_TERM_LEN` filters these out of Deepgram's
+  keyword-boost list before it's sent.
 
 ---
 
@@ -113,38 +174,54 @@ streams raw PCM to the backend continuously. Silero VAD detects speech onset;
 if a turn is currently in flight, `MIN_BARGE_IN_SPEECH_MS` (350ms) of
 *confirmed* speech — not just onset — is required before actually
 interrupting, filtering out brief blips like the mic picking up the agent's
-own TTS onset.
+own TTS onset. Speech duration is measured from the buffered audio itself,
+not wall-clock time since onset — mic frames arrive in bursts and can queue
+up behind other work, so "elapsed since onset" can badly under-read how much
+speech was actually captured.
 
 **Echo mitigation.** Without headphones, the mic can pick up the agent's own
 voice off the speakers and misfire a barge-in. The confirmation threshold
-rises to 600ms specifically while TTS audio is actively playing (the real
-acoustic-echo window) vs. 350ms while the agent is just "thinking" — a
-mitigation, not true acoustic echo cancellation, which would require either
-a shared AEC reference signal or the full WebRTC audio processing module.
+rises to 600ms specifically while TTS audio is estimated audible — either
+still generating or, via a server-side estimate of buffered client playback
+time (`playback_until`), still playing out on the client even after the
+server finished streaming it — vs. 350ms while the agent is just "thinking."
+A mitigation, not true acoustic echo cancellation, which would require
+either a shared AEC reference signal or the full WebRTC audio processing
+module.
 
-On confirmed barge-in: the server sets a cancellation event (which unwinds
-both the in-flight Anthropic stream and the TTS loop), sends an explicit
-`barge_in` message so the client tears down its `AudioContext` immediately
-rather than waiting for the turn to notice it's been canceled, and starts
-buffering the interrupting speech as the next turn.
+**One decision point per utterance, not two independent ones.** An earlier
+version could route and answer an utterance on one path while a separate
+speaker-verification path was still deciding whether to reject it — a race
+that let a rejected utterance still get answered, and left the interrupted
+turn's audio streaming to completion because the cancellation path never
+fired. Now: once a session has an enrolled voice, a confirmed barge-in
+*defers* the actual interrupt — playback is paused (ducked) immediately, but
+generation isn't canceled and the client's `AudioContext` isn't torn down
+until the utterance also passes speaker verification at finalize. Reject →
+playback resumes, the old turn is left fully intact. Accept → the server
+sends `barge_in` (client discards all buffered audio immediately), cancels
+the in-flight Anthropic stream and TTS loop, and only then starts routing the
+new utterance as the next turn. Before any voice is enrolled, barge-in stays
+immediate (nothing to verify against yet).
 
 ---
 
 ## 5. Speaker verification — voice lock
 
 An always-on mic in a shared space will pick up a TV, a roommate, or anyone
-else in the room — and unlike a hallucination, that's a *real* utterance
-Whisper will transcribe correctly. Filtering it requires knowing **who** is
-speaking, not just whether someone is.
+else in the room — and unlike a hallucination, that's a *real* utterance the
+STT backend will transcribe correctly. Filtering it requires knowing **who**
+is speaking, not just whether someone is.
 
 `speaker_id.py` uses Resemblyzer's `VoiceEncoder` (the small, CPU-friendly
 "d-vector" model behind Google's Generalized End-to-End speaker verification
 loss) to enroll a voiceprint from the session's first genuine utterance, then
 checks every later hands-free/barge-in utterance against it by cosine
-similarity **before** it reaches Whisper — a mismatch never gets
-transcribed, never triggers a barge-in, never becomes a new turn.
+similarity (`SIMILARITY_THRESHOLD = 0.60`) **before** it reaches the STT
+backend — a mismatch never gets transcribed, never triggers a barge-in,
+never becomes a new turn.
 
-Two corrections found through live testing, not just unit tests:
+Corrections found through live testing, not just unit tests:
 
 - **Fail open on short utterances.** Barge-in is deliberately fast — a
   confirmed interrupt needs as little as 350ms of speech — but reliable
@@ -160,6 +237,16 @@ Two corrections found through live testing, not just unit tests:
   different-speaker ~0.57 — nearly indistinguishable) until the buffer was
   run through Resemblyzer's own VAD-based silence-trimming first (restoring
   ~0.85+ vs. ~0.52-0.56 — a clean gap).
+- **Never enroll (or EMA-update) from echo-contaminated audio.** An
+  utterance whose onset overlapped agent playback risks embedding the
+  agent's own TTS voice bleeding through the mic, not the user's — reproduced
+  live: an enrollment taken during playback then locked the *real* user out
+  of their own session for the rest of it. `utt_during_playback` tracks
+  whether an utterance's onset overlapped estimated agent audio and, if so,
+  the utterance is used for verification but never for enrollment or the
+  running EMA update. A minimum captured length (`MIN_ENROLL_AUDIO_SEC`,
+  2.0s) applies too — too short an utterance doesn't carry enough signal to
+  safely become the reference voiceprint.
 
 The voiceprint isn't frozen either: every utterance that's both accepted and
 long enough to verify nudges it via an exponential moving average, so it
@@ -179,30 +266,87 @@ every turn). Agents share a running memory (`memory.py`) extracted
 asynchronously per turn — a fire-and-forget background call, not blocking
 the response on its own separate Anthropic round-trip.
 
+**Query rewrite before routing.** The router is stateless — it sees only the
+current turn's text — so a vague follow-up ("give me more of those", "what
+about Dallas?") routes on essentially no signal. `router.py`'s
+`rewrite_query` runs first: given the session's recent (user, agent) turn
+history, it resolves the follow-up into a standalone query ("Do you have any
+CE courses or study clubs available in Dallas, Texas?") *before* the router
+sees it. The original, un-rewritten text is still what the agent responds
+to and what reaches the transcript — only the routing decision uses the
+rewritten form.
+
+**Teammate-attributed shared history.** All agents in a session read/write
+the same LangGraph-checkpointed conversation thread, so a turn routed to a
+different agent than the one before it still sees everything said so far —
+but a peer agent's prior answer isn't *this* agent's own output, and it
+isn't something the user said either. `agent.py` keeps a peer's answers on
+the assistant side of the conversation (preserving the real question/answer
+shape) but prefixes them `[Answered by your teammate <name>]`, and
+`_team_context_block` adds a system-prompt paragraph naming the session's
+other agents and explaining that convention. Earlier, peer answers were
+remapped to the *user* role instead — which then got fused by Anthropic's
+strict-alternation merge into one giant first message, and the model read
+the whole thing, teammate answers included, as something the user had just
+personally told it ("thanks for sharing that context!").
+
 Tool calling (`tools.py`: `web_search` via Exa/DDG, `get_current_datetime`,
 `calculator`) follows the standard LangGraph shape —
 `call_model → (tool_use? → tools → call_model again : done)` — built
 directly against the raw Anthropic SDK rather than a `langchain_anthropic`
 wrapper. The model call is streamed so a barge-in can close the HTTP
-connection mid-generation instead of just discarding an eventual result.
+connection mid-generation instead of just discarding an eventual result. The
+system prompt also asks the model to speak one short sentence before calling
+any tool ("Let me look that up…") so there's something to say — and for the
+TTS pipeline to play — while the tool runs, instead of dead air followed by
+an answer that mentions the search after the fact.
 
 ---
 
 ## 7. Multi-model TTS
 
 `tts.py` lazy-loads TTS backends as singletons, warmed in background threads
-on server startup so the first real request isn't paying cold-load cost:
+on server startup so the first real request isn't paying cold-load cost
+(cloud backends are skipped at warmup — no local weights to warm, and
+warming would just be a paid call):
 
 | Model | Size | Notes |
 |---|---|---|
 | Kokoro 82M | 82MB | PyTorch, MPS-accelerated on Apple Silicon |
 | Piper ONNX | 55MB | CPU-optimized, lowest time-to-first-audio |
+| Cartesia Sonic | cloud | Industry-standard cloud TTS, needs `CARTESIA_API_KEY` |
 
 Every model streams raw float32 PCM at a normalized 24kHz, so the frontend's
-playback path doesn't care which backend produced it. `ttfa_ms` (time from
-TTS start to first audio chunk sent) and `model_load_ms` (non-zero only on a
-cold load) are surfaced per-turn in the UI as real inference metrics, not
-hidden behind a spinner.
+playback path doesn't care which backend produced it — and each agent picks
+its own model/voice independently, live, via `set_model`/`set_voice`.
+
+**Cartesia had to be switched from `tts.bytes()` to `tts.sse()`.** The
+`bytes()` endpoint buffers the *entire* synthesis before returning anything —
+measured 3.9s to the first (and only) chunk for a two-sentence paragraph,
+defeating the whole reason to reach for Cartesia (Sonic's real selling point
+is ~90ms streaming latency). `sse()` is the actual incremental endpoint
+(measured ~300ms to first chunk). Getting that right also surfaced a subtler
+bug: the SDK's `Stream` object holds a reference to its own generator, a
+genuine reference cycle that Python's plain refcounting can't collect —
+breaking out of a bare `for` loop on barge-in left the HTTP connection open
+indefinitely (confirmed: zero `close()` calls, even milliseconds after an
+early return), meaning Cartesia's server would keep generating and pushing
+audio into a socket nobody was reading. Using the SDK's context-manager form
+closes the connection deterministically on every exit path. Note this still
+means a barge-in during Cartesia playback "poisons" that pooled HTTP
+connection (a response aborted mid-read can't be safely reused per
+HTTP/1.1 keep-alive semantics), so the *next* Cartesia call after an
+interrupt pays for a fresh TCP+TLS handshake — a small, real, and currently
+un-mitigated latency cost specific to the cloud backend.
+
+`ttfa_ms` is TTS-only latency: the clock starts when the first sentence is
+handed to the TTS engine, not when the turn starts — an earlier version
+started it at turn creation, so it silently included however long Claude
+took to generate the first sentence, making TTFA an LLM+TTS number instead
+of a synthesis number. Cold model-load time is subtracted out too and
+reported separately as `model_load_ms` (non-zero only on a cold load), so
+`ttfa_ms` stays a clean warm-path synthesis metric — surfaced per-turn in the
+UI as a real inference metric, not hidden behind a spinner.
 
 ---
 
@@ -213,10 +357,12 @@ hidden behind a spinner.
 | Message | Purpose |
 |---|---|
 | `prompt` | Text-submitted turn |
-| `mic_frame` | Continuous hands-free/barge-in mic stream (16kHz f32 PCM) |
+| `mic_frame` | Continuous hands-free/barge-in mic stream (16kHz f32 PCM) — gated client-side by voice mode (§9) |
 | `dictation_start` / `dictation_frame` / `dictation_stop` | Push-to-talk dictation |
 | `interrupt` | Manual interrupt button |
 | `set_voice` / `set_model` | Per-agent TTS config |
+| `set_vocab` | Live-edit the session's ASR vocab bias (§3) — user terms only; Exa-discovered terms are preserved across the edit |
+| `set_stt_backend` | Live-switch this session's STT backend (§3) — independent per session, no restart |
 
 **Server → client**
 
@@ -228,13 +374,32 @@ hidden behind a spinner.
 | `text_chunk` | One complete sentence, sent the instant it's generated |
 | `turn_text` | Full text + latency/tool metadata, once per turn |
 | `audio_chunk` | One TTS audio piece; `text` set only on a sentence's first piece, for audio-synced reveal |
+| `audio_pause` / `audio_resume` | Playback ducked pending barge-in confirmation, or resumed on reject (§4) |
 | `audio_end` / `interrupted` | Turn lifecycle |
-| `barge_in` | Interruption detected — stop playback immediately |
+| `barge_in` | Interruption confirmed — discard all buffered audio immediately |
 | `partial_transcript` / `user_transcript` | Live and finalized hands-free/dictation transcripts |
+| `dictation_result` | Final push-to-talk transcript, once VAD detects trailing silence or the mic button is released |
+| `vocab_updated` / `stt_backend_updated` | Ack for `set_vocab` / `set_stt_backend`, with the resulting active value |
+| `no_match` / `error` | No agent matched the routed prompt / session-level error |
 
 ---
 
-## 9. Known limitations
+## 9. Voice mode — explicit start/stop
+
+Hands-free listening (the mic tap that feeds both barge-in and hands-free
+turns) is gated by a single client-side flag, off by default on load —
+nothing turns it on except the user clicking "Start," and nothing turns it
+off except clicking "Stop"; no other code path mutates it. This is a
+client-side send-gate on `mic_frame`, not a teardown of the underlying
+capture pipeline: the mic stream itself starts once per session on WebSocket
+connect and keeps running regardless, because manual push-to-talk dictation
+taps the same shared stream and doesn't request its own `getUserMedia` — so
+toggling voice mode off doesn't release the OS-level mic indicator, it just
+stops those frames from being sent to (and acted on by) the backend.
+
+---
+
+## 10. Known limitations
 
 - **Echo mitigation, not cancellation.** The barge-in threshold change (§4)
   reduces false positives from speaker bleed but isn't real AEC. A shared
@@ -248,6 +413,18 @@ hidden behind a spinner.
 - **`ScriptProcessorNode`, not `AudioWorklet`,** for the mic tap — deprecated
   but doesn't need a separate worklet module to load, and still supported in
   all current major browsers.
+- **A barge-in "poisons" the current Cartesia connection.** Aborting an
+  in-progress `sse()` read (required to stop playback fast) means that HTTP
+  connection can't be safely returned to the keep-alive pool, so the *next*
+  Cartesia call pays for a fresh TCP+TLS handshake (§7). Real but bounded —
+  a one-time cost per interrupt, not a leak — and only affects the cloud TTS
+  backend.
+- **Synthetic test audio is not sufficient validation for ASR changes.**
+  Proven twice in this project: a `say`-generated test clip passed a
+  candidate STT backend's hotword-biasing test, and that backend still
+  failed to recognize the same term on the user's real voice (§3). Any
+  future STT backend change needs to be validated by the user speaking to
+  it, not by a synthesized clip alone.
 
 ---
 
@@ -258,5 +435,12 @@ make install   # venv + backend deps + frontend deps
 make dev       # backend (:8000) + frontend (:3000) together
 ```
 
-Requires `ANTHROPIC_API_KEY` (and optionally `EXA_API_KEY` for web search)
-in a repo-root `.env`.
+Requires `ANTHROPIC_API_KEY` (and optionally `EXA_API_KEY` for web search,
+`vocab` bias enrichment) in a repo-root `.env`.
+
+Optional cloud backends, both purely additive — nothing else changes if
+they're absent, and any session can still choose the local default:
+`DEEPGRAM_API_KEY` unlocks the `deepgram` STT backend, `CARTESIA_API_KEY`
+unlocks the `cartesia` TTS model. `STT_BACKEND` (`whisper` / `mlx-whisper` /
+`deepgram`) sets the process-wide default a new session starts with; any
+session can override it live afterward via the STT selector (§3).
