@@ -80,7 +80,7 @@ function makeSession(name: string, agentDefs: AgentDef[], vocab: string): Sessio
     liveTranscript: "",
     activeTools: [],
     awaitingReply: false,
-    listeningEnabled: true,
+    listeningEnabled: false,   // voice mode starts OFF — the user clicks "Start" to enable it
   };
 }
 
@@ -264,7 +264,7 @@ export default function Home() {
   }, [updateSession]);
 
   const toggleListening = useCallback((id: string) => {
-    const next = !(listeningEnabledRef.current[id] ?? true);
+    const next = !(listeningEnabledRef.current[id] ?? false);
     listeningEnabledRef.current[id] = next;
     updateSession(id, { listeningEnabled: next });
   }, [updateSession]);
@@ -329,7 +329,7 @@ export default function Home() {
     activeMsgIdRefs.current[session.id] = {};
     pendingTurnMetaRefs.current[session.id] = {};
     currentTurnIdRef.current[session.id] = "__none__";
-    listeningEnabledRef.current[session.id] = true;
+    listeningEnabledRef.current[session.id] = false;   // matches the "starts stopped" default in makeSession
 
     try {
       const res = await fetch(`${API}/session/start`, {

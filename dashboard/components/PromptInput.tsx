@@ -75,19 +75,23 @@ export default function PromptInput({
       : handsFreeListening ? "border-emerald-500/30 bg-emerald-950/5"
       : "border-gray-700 focus-within:border-indigo-500/70 bg-gray-900/60"
     }`}>
-      {/* Hands-free listening toggle — always visible so it can be paused mid-turn too */}
+      {/* Voice mode toggle — starts OFF; stays exactly as the user left it until
+          they click it again (nothing else flips this automatically). */}
       <button
         onClick={onToggleListening}
-        title={listeningEnabled ? "Stop listening (pauses hands-free voice input and barge-in)" : "Resume listening"}
-        className="flex items-center pl-2 pr-1 shrink-0"
+        title={listeningEnabled ? "Stop voice mode (pauses hands-free voice input and barge-in)" : "Start voice mode"}
+        className={`flex items-center gap-1.5 pl-2 pr-2.5 shrink-0 rounded-xl text-xs font-medium transition-colors ${
+          listeningEnabled ? "text-emerald-400" : "text-gray-500 hover:text-gray-300"
+        }`}
       >
         {listeningEnabled ? <ListeningWave active={handsFreeListening} /> : <MutedIcon />}
+        {listeningEnabled ? "Stop" : "Start"}
       </button>
       <input
         type="text"
         className="flex-1 bg-transparent px-3 py-2 text-sm text-gray-100 placeholder-gray-600 focus:outline-none"
         placeholder={
-          !listeningEnabled ? "Voice input paused — click the icon to resume, or type…"
+          !listeningEnabled ? "Click Start for voice mode, or type…"
           : transcribing ? "Transcribing…"
           : listening ? "Listening…"
           : disabled ? "Agent is responding…"
