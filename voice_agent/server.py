@@ -464,121 +464,9 @@ def _exa_vocab_terms(seed_terms: list[str]) -> list[str]:
         return []
 
 
-# Parakeet has no hotwords/prompt biasing, so the per-session vocab bias is
-# applied AFTER decoding: for each canonical term, slide a same-length word
-# window over the transcript and rewrite a close match to the canonical form.
-# "Close" is judged by spelling (rapidfuzz string ratio) OR by sound (metaphone
-# phonetic code), so a term whose letters drifted but still sounds right is still
-# caught ("brocksoar"→"BruxZir", "vivinear"→"Vivaneer").
-#
-# The phonetic test is gated to DISTINCTIVE terms — those whose metaphone code is
-# long (≥6 chars). Collision risk scales with how short a code is (measured
-# against a 221k-word dictionary): short codes belong to common words, and
-# sounds-alike-matching them corrupts real speech — e.g. "compost" shares
-# "Composite"'s code "KMPST" exactly, "aesthetic"→"Esthetic", "digitally"→
-# "Digital". A long code like BruxZir's "BRKSSR" has 0 dictionary false-positives
-# even at ratio 85, so a *fuzzy* code match safely accepts "brocksoar"→"BRKSR"
-# (one edit away). Terms with short codes (Vivaneer, Composite, Digital, …) get
-# spelling-only matching — a mis-hearing of those beyond the spelling threshold
-# is left uncorrected rather than risk rewriting a legitimate word. Unlike
-# hotwords this can never invent a term that wasn't spoken (it only rewrites
-# something already transcribed); and mis-hearings that match neither the
-# spelling nor the sound (e.g. "Druxord" vs "BruxZir" — initial consonant AND
-# ending both drifted) are left alone. Only decode-time biasing (Whisper) can
-# recover those.
-_VOCAB_FUZZY_THRESHOLD = 85            # spelling ratio (0-100) that alone accepts a rewrite
-_VOCAB_PHONETIC_MIN_CODE_LEN = 6      # only sounds-alike-match metaphone codes at least this long
-_VOCAB_PHONETIC_FUZZY_THRESHOLD = 88  # fuzzy ratio between two (long) metaphone codes to accept
-_VOCAB_MIN_TERM_LEN = 4   # shared floor: below this, a bias term is too short/generic to safely
-                          # match against (post-ASR correction) or boost (Deepgram decode-time) —
-                          # see both use sites for the reproduced failure each guards against
-
-
-def _phonetic_code(s: str) -> str:
-    """Metaphone code of a word/phrase (letters/digits only, spaces dropped), for
-    sounds-alike matching. Returns "" when jellyfish isn't installed or on any
-    failure — callers then fall back to the fuzzy ratio alone, so phonetic
-    matching is a pure enhancement, never a hard dependency."""
-    try:
-        import jellyfish
-    except ImportError:
-        return ""
-    key = re.sub(r"[^a-z0-9]", "", s.lower())
-    if not key:
-        return ""
-    try:
-        return jellyfish.metaphone(key)
-    except Exception:
-        return ""
-
-
-# A word the ASR legitimately produced must not be "corrected" — only likely
-# mis-transcriptions (out-of-vocabulary tokens) should be. Common English words
-# that merely resemble a bias term ("compost"~"Composite", "aesthetic"~
-# "Esthetic", "dentist"~"Dentistry" — all real risks once Exa adds common-word
-# terms) have to be left alone. We gate corrections on the system word list: a
-# window made entirely of real English words is never rewritten. Loaded once; if
-# no word list is found the guard is simply off (behaviour reverts to
-# spelling/phonetic matching alone).
-_WORDLIST_PATHS = ("/usr/share/dict/words", "/usr/dict/words")
-_english_words: "frozenset[str] | None" = None
-
-
-def _known_words() -> "frozenset[str]":
-    global _english_words
-    if _english_words is None:
-        loaded: frozenset[str] = frozenset()
-        for path in _WORDLIST_PATHS:
-            try:
-                with open(path, encoding="utf-8", errors="ignore") as f:
-                    loaded = frozenset(w.strip().lower() for w in f if w.strip().isalpha())
-                break
-            except OSError:
-                continue
-        _english_words = loaded
-    return _english_words
-
-
-def _apply_vocab_correction(text: str, terms: list[str], threshold: int = _VOCAB_FUZZY_THRESHOLD) -> str:
-    if not text or not terms:
-        return text
-    from rapidfuzz import fuzz
-    words = text.split()
-    lower = [w.strip(".,!?;:'\"").lower() for w in words]
-    for term in terms:
-        if len(term) < _VOCAB_MIN_TERM_LEN:       # too short — matches too eagerly
-            continue
-        tw = term.split()
-        n = len(tw)
-        term_lc = term.lower()
-        term_phon = _phonetic_code(term_lc)
-        long_code = len(term_phon) >= _VOCAB_PHONETIC_MIN_CODE_LEN
-        i = 0
-        while i + n <= len(words):
-            last = words[i + n - 1]
-            trailing = last[len(last.rstrip(".,!?;:")):]   # trailing punctuation, if any
-            current = words[i:i + n - 1] + [last[:len(last) - len(trailing)]]
-            if current == tw:                # already canonical (case-sensitive) — leave it
-                i += n
-                continue
-            window = " ".join(lower[i:i + n])
-            ratio = fuzz.ratio(window, term_lc)
-            # Sounds-alike only for distinctive (long-code) terms — see the note
-            # above on why short codes are spelling-only.
-            sounds_alike = long_code and \
-                fuzz.ratio(_phonetic_code(window), term_phon) >= _VOCAB_PHONETIC_FUZZY_THRESHOLD
-            # Never rewrite a window that's already valid English (see _known_words):
-            # the ASR meant those words; only mis-transcriptions get corrected.
-            known = _known_words()
-            already_valid = bool(known) and all(w in known for w in lower[i:i + n])
-            if not already_valid and (ratio >= threshold or sounds_alike):
-                words[i:i + n] = tw
-                words[i + n - 1] += trailing  # restore the window's trailing punctuation
-                lower[i:i + n] = [w.lower() for w in tw]
-                i += n
-            else:
-                i += 1
-    return " ".join(words)
+_VOCAB_MIN_TERM_LEN = 4   # a bias term shorter than this is too short/generic to safely
+                          # boost (Deepgram decode-time) — see use site for the reproduced
+                          # failure this guards against
 
 
 def _transcribe_pcm_f32(pcm_bytes: bytes, hotwords: str = "", backend: str = "") -> str:
@@ -640,8 +528,7 @@ def _transcribe_deepgram(audio: np.ndarray, hotwords: str = "") -> str:
     # exact same audio came back correct with every other bias term applied and
     # "CE" removed. A short, common-sounding term gets enough of a decode-time
     # probability boost to hijack unrelated audio that only vaguely rhymes with
-    # it. _VOCAB_MIN_TERM_LEN (4) matches the same floor _apply_vocab_correction
-    # already uses for the identical reason on the Parakeet/post-ASR path.
+    # it.
     for term in (t for t in hotwords.split(", ") if t) if hotwords else []:
         if len(term) < _VOCAB_MIN_TERM_LEN:
             continue
