@@ -69,7 +69,7 @@ flowchart TD
 
 ---
 
-## 3. Speech recognition — reliability, not just accuracy
+## 3. Speech recognition
 
 - **Hallucination gate, every backend.** Near-silent/noisy buffers can
   produce confident-sounding hallucinated phrases ("thank you", "you",
@@ -126,7 +126,7 @@ flowchart TD
 
 ---
 
-## 4. Barge-in — interrupting the agent mid-response
+## 4. Barge-in
 
 - A second, always-on mic tap streams raw PCM continuously. Silero VAD
   detects onset; `MIN_BARGE_IN_SPEECH_MS` (350ms) of *confirmed* speech —
@@ -151,7 +151,7 @@ flowchart TD
 
 ---
 
-## 5. Speaker verification — voice lock
+## 5. Speaker verification
 
 - An always-on mic in a shared space picks up a TV, roommate, etc. —
   unlike a hallucination, that's a *real* utterance STT transcribes
@@ -280,7 +280,7 @@ flowchart TD
 
 ---
 
-## 9. Voice mode — explicit start/stop
+## 9. Voice mode
 
 - Hands-free listening (mic tap feeding barge-in + hands-free turns) is
   gated by a single client-side flag, off by default — only "Start"/"Stop"
