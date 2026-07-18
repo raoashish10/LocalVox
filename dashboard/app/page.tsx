@@ -23,6 +23,15 @@ export type Agent = {
   model_load_ms: number;
 };
 
+export type TraceSpan = {
+  name: string;         // "mic+vad" | "stt" | "llm" | "tts"
+  start_ms: number;     // offset from the utterance's start (VAD onset, or turn start for typed prompts)
+  duration_ms: number;
+  [key: string]: string | number;   // extra per-span metadata (e.g. stt's "backend")
+};
+
+export type Trace = { spans: TraceSpan[]; total_ms: number };
+
 export type Message = {
   id: string;
   agent_id: string;
@@ -33,6 +42,7 @@ export type Message = {
   routing_reason: string;
   isUser?: boolean;
   tool_calls?: string[];
+  trace?: Trace;   // mic/vad/stt/llm/tts waterfall, attached on "audio_end"
 };
 
 export type SttBackendInfo = { id: string; label: string; description: string; available: boolean };
@@ -45,6 +55,8 @@ export type SessionEntry = {
   name: string;
   agentDefs: AgentDef[];   // user-defined agent specs
   vocab: string;           // user-supplied ASR vocab bias (comma-separated important words)
+  exaVocab: string[];      // Exa-discovered terms seeded from vocab, read-only — set at session
+                           // start and refreshed (unchanged) on every "vocab_updated" ack
   sttBackend: string;      // active STT backend for this session ("" until /session/start resolves it)
   agents: Agent[];
   messages: Message[];
@@ -69,6 +81,7 @@ function makeSession(name: string, agentDefs: AgentDef[], vocab: string): Sessio
     name,
     agentDefs,
     vocab,
+    exaVocab: [],
     sttBackend: "",
     agents: [],
     messages: [],
@@ -350,7 +363,10 @@ export default function Home() {
       agents.forEach((a) => { agentMap[a.agent_id] = a; });
       agentMapRefs.current[session.id] = agentMap;
 
-      updateSession(session.id, { agents, backendId: data.session_id, sttBackend: data.stt_backend });
+      updateSession(session.id, {
+        agents, backendId: data.session_id, sttBackend: data.stt_backend,
+        exaVocab: data.exa_vocab ?? [],
+      });
 
       const ws = new WebSocket(`ws://localhost:8000/session/${data.session_id}/stream`);
       wsRefs.current[session.id] = ws;
@@ -480,9 +496,34 @@ export default function Home() {
             : undefined);
         }
 
+        if (msg.type === "vocab_updated") {
+          // Was previously dropped entirely — the server has always sent this
+          // ack, but nothing here ever read it, so the Exa-discovered terms
+          // (and, on a live edit, the just-applied bias) never reached the UI.
+          updateSession(sid, { exaVocab: msg.exa_vocab ?? [] });
+        }
+
         if (msg.type === "audio_end") {
           sendingRef.current[sid] = false;
           updateSession(sid, { activeAgentId: null, state: "ready" });
+
+          // Attach the completed mic/vad/stt/llm/tts trace to this turn's
+          // bubble — same activeMsgIdRefs lookup turn_text uses above. Only
+          // non-empty traces (an upstream turn had at least one span) are
+          // worth rendering.
+          const traceMsg = msg.trace as Trace | undefined;
+          if (traceMsg && traceMsg.spans?.length > 0) {
+            const existingId = activeMsgIdRefs.current[sid]?.[msg.agent_id];
+            if (existingId) {
+              setSessions((prev) => prev.map((s) =>
+                s.id === sid
+                  ? { ...s, messages: s.messages.map((m) =>
+                      m.id === existingId ? { ...m, trace: traceMsg } : m
+                    ) }
+                  : s
+              ));
+            }
+          }
         }
 
         if (msg.type === "interrupted") {
@@ -617,7 +658,7 @@ export default function Home() {
               </>
             ) : (
               <h1 className="text-base font-semibold tracking-tight text-gray-500">
-                {creating ? "New session" : "Voice Agent Platform"}
+                {creating ? "New session" : "LocalVox"}
               </h1>
             )}
           </div>
@@ -676,7 +717,7 @@ export default function Home() {
                   ))}
                 </div>
                 <ToolsBar tools={tools} />
-                <KeywordEditor value={active.vocab} onChange={(v) => changeVocab(active.id, v)} />
+                <KeywordEditor value={active.vocab} exaVocab={active.exaVocab} onChange={(v) => changeVocab(active.id, v)} />
               </div>
             )}
 
@@ -769,7 +810,7 @@ function AgentIcon() {
 // Live ASR keyword editor — edits the session's vocab bias mid-conversation.
 // Debounced so we don't fire a set_vocab per keystroke; takes effect on the
 // next utterance (backend reads session.vocab_bias live).
-function KeywordEditor({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function KeywordEditor({ value, exaVocab, onChange }: { value: string; exaVocab: string[]; onChange: (v: string) => void }) {
   const [text, setText] = useState(value);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => { setText(value); }, [value]);
@@ -779,15 +820,32 @@ function KeywordEditor({ value, onChange }: { value: string; onChange: (v: strin
     timer.current = setTimeout(() => onChange(v), 500);
   };
   return (
-    <div className="flex items-center gap-2">
-      <span className="text-[11px] font-medium text-gray-500 uppercase tracking-wider shrink-0">Keywords</span>
-      <input
-        type="text"
-        value={text}
-        onChange={(e) => handle(e.target.value)}
-        placeholder="Add important words live — comma-separated (applies to the next utterance)"
-        className="flex-1 bg-gray-900 border border-gray-700 focus:border-indigo-500/60 rounded-lg px-3 py-1.5 text-xs text-gray-100 placeholder-gray-600 focus:outline-none transition-colors"
-      />
+    <div className="flex flex-col gap-1.5">
+      <div className="flex items-center gap-2">
+        <span className="text-[11px] font-medium text-gray-500 uppercase tracking-wider shrink-0">Keywords</span>
+        <input
+          type="text"
+          value={text}
+          onChange={(e) => handle(e.target.value)}
+          placeholder="Add important words live — comma-separated (applies to the next utterance)"
+          className="flex-1 bg-gray-900 border border-gray-700 focus:border-indigo-500/60 rounded-lg px-3 py-1.5 text-xs text-gray-100 placeholder-gray-600 focus:outline-none transition-colors"
+        />
+      </div>
+      {exaVocab.length > 0 && (
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-medium text-gray-600 uppercase tracking-wider shrink-0">Found</span>
+          <div className="flex flex-wrap gap-1.5">
+            {exaVocab.map((term) => (
+              <span
+                key={term}
+                className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 font-mono"
+              >
+                {term}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

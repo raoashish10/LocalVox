@@ -24,6 +24,7 @@ from agent_factory import AgentConfig
 from agent import build_agent
 from router import route, rewrite_query
 from memory import SharedMemory
+from tracing import Trace
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ class TurnEvent:
     model_load_ms: float = 0.0  # >0 only when model was cold-loaded this turn
     tool_calls: list = field(default_factory=list)   # tool names invoked this turn
     tool_latency_ms: float = 0.0
+    trace: dict = field(default_factory=dict)   # mic/vad/stt/llm/tts waterfall — set on "audio_end" only
     turn_id: str = ""   # unique per agent-response. A canceled turn's TTS task can still
                           # have audio_chunks in flight when the *next* turn's turn_start
                           # already fired (start_turn only waits up to 2s for the old task
@@ -102,7 +104,16 @@ class MultiAgentSession:
             agent.voice_label = MODEL_META[model_id].voices[0]["label"] if MODEL_META[model_id].voices else model_id
             log.info(f"[{agent.name}] model → {model_id}")
 
-    async def handle_prompt(self, prompt: str, on_event: EventCallback):
+    async def handle_prompt(self, prompt: str, on_event: EventCallback, trace: Trace | None = None):
+        # `trace` carries mic/VAD/STT spans already recorded upstream (see
+        # server.py's _finalize_barge_in) so this turn's LLM/TTS spans land
+        # in the same waterfall. A typed "prompt" message has no upstream
+        # audio and passes None — start a fresh trace here instead, so
+        # typed turns still get an LLM+TTS trace (just without the earlier
+        # stages, which correctly never happened).
+        if trace is None:
+            trace = Trace()
+
         # A FRESH event per turn, ASSIGNED rather than cleared: interrupt()
         # always targets the newest turn via self._stop_event, while a previous
         # turn that outlived start_turn's wind-down timeout keeps checking its
@@ -200,7 +211,7 @@ class MultiAgentSession:
 
             self.tts_active = True
             tts_task = asyncio.create_task(
-                _stream_tts_chunks(agent, chunk_queue, stop_event, on_event, turn_id)
+                _stream_tts_chunks(agent, chunk_queue, stop_event, on_event, turn_id, trace)
             )
             try:
                 # Only the new message goes in "messages" — the checkpointer
@@ -208,27 +219,28 @@ class MultiAgentSession:
                 # everything said so far on this thread, and LangGraph's
                 # add_messages reducer appends this one onto it rather than
                 # replacing it.
-                state = await loop.run_in_executor(None, self._graphs[agent.agent_id].invoke, {
-                    "messages": [HumanMessage(content=user_msg)],
-                    "memory_context": self._memory.context_block(),
-                    "response_text": "",
-                    "latency_ms": 0.0,
-                    "tool_latency_ms": 0.0,
-                    "tool_calls": [],
-                    "tool_hops": 0,
-                    "canceled": False,
-                }, {
-                    "configurable": {
-                        "thread_id": self._thread_id,
-                        # Per-invocation plumbing, not conversation state — kept out of
-                        # AgentState because the checkpointer serializes graph state
-                        # after every step, and neither a threading.Event nor a
-                        # callable is serializable.
-                        "cancel_event": stop_event,
-                        "on_tool_start": on_tool_start,
-                        "on_text_chunk": on_text_chunk,
-                    },
-                })
+                with trace.span("llm", agent=agent.name):
+                    state = await loop.run_in_executor(None, self._graphs[agent.agent_id].invoke, {
+                        "messages": [HumanMessage(content=user_msg)],
+                        "memory_context": self._memory.context_block(),
+                        "response_text": "",
+                        "latency_ms": 0.0,
+                        "tool_latency_ms": 0.0,
+                        "tool_calls": [],
+                        "tool_hops": 0,
+                        "canceled": False,
+                    }, {
+                        "configurable": {
+                            "thread_id": self._thread_id,
+                            # Per-invocation plumbing, not conversation state — kept out of
+                            # AgentState because the checkpointer serializes graph state
+                            # after every step, and neither a threading.Event nor a
+                            # callable is serializable.
+                            "cancel_event": stop_event,
+                            "on_tool_start": on_tool_start,
+                            "on_text_chunk": on_text_chunk,
+                        },
+                    })
             finally:
                 await chunk_queue.put(None)   # sentinel: no more sentences this turn
 
@@ -282,7 +294,7 @@ class MultiAgentSession:
 
 async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str | None]",
                               stop_event: threading.Event,
-                              on_event: EventCallback, turn_id: str) -> bool:
+                              on_event: EventCallback, turn_id: str, trace: Trace) -> bool:
     """Consume sentence-text chunks as the LLM generates them (queued by
     on_text_chunk, which also dispatches "text_chunk" to the client directly —
     this loop is audio-only) and synthesize + stream TTS for each chunk in
@@ -305,6 +317,7 @@ async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str
     stats_before = get_load_stats(model_id)
     was_loaded = stats_before.loaded
     t_start = None            # set on the first dequeued sentence, NOT here — see docstring
+    tts_span_start = None     # same moment as t_start, but on Trace's monotonic() clock
     first_audio = True
     interrupted = False
 
@@ -318,6 +331,7 @@ async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str
 
         if t_start is None:      # first real sentence of this turn → start the TTS-only clock
             t_start = time.perf_counter()
+            tts_span_start = time.monotonic()
 
         # "text_chunk" already dispatched from on_text_chunk (session.py's
         # handle_prompt) the instant this sentence was generated — this loop
@@ -377,6 +391,8 @@ async def _stream_tts_chunks(agent: AgentConfig, chunk_queue: "asyncio.Queue[str
             break
 
     if not interrupted:
-        await on_event(TurnEvent(kind="audio_end", agent=agent, turn_id=turn_id))
+        if tts_span_start is not None:
+            trace.record("tts", tts_span_start, time.monotonic(), model=model_id)
+        await on_event(TurnEvent(kind="audio_end", agent=agent, turn_id=turn_id, trace=trace.to_dict()))
 
     return interrupted
