@@ -14,7 +14,7 @@ export default function Sidebar({ sessions, activeId, onSelect, onNew }: Props) 
     <aside className="w-64 shrink-0 border-r border-gray-800 bg-gray-950 flex flex-col h-screen">
       {/* Header */}
       <div className="px-4 py-4 border-b border-gray-800">
-        <p className="text-xs font-semibold text-gray-400 uppercase tracking-widest">Voice Agent Platform</p>
+        <p className="text-xs font-semibold text-gray-400 uppercase tracking-widest">LocalVox</p>
       </div>
 
       {/* New session button */}

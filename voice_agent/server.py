@@ -127,6 +127,7 @@ from tts import MODEL_META, get_model, default_voice, CLOUD_TTS_MODELS, OUTPUT_S
 from tools import TOOLS
 from vad import BargeInVAD, SAMPLE_RATE as VAD_SAMPLE_RATE
 import speaker_id
+from tracing import Trace
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -186,6 +187,7 @@ MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open 
 # compute, and its single worker naturally serializes transcriptions so
 # partials can't pile up and thrash CPU either.
 _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
+
 
 # Pre-roll ring byte budget: float32 (4 bytes) @ 16kHz. Trimmed to this on every mic frame.
 BARGE_IN_PREROLL_BYTES = int(VAD_SAMPLE_RATE * 4 * BARGE_IN_PREROLL_MS / 1000)
@@ -667,6 +669,9 @@ class StartResponse(BaseModel):
     session_id: str
     agents: list[dict]
     stt_backend: str
+    exa_vocab: list[str] = []   # Exa-discovered terms from session start — the client
+                                 # never otherwise learns these, since only the merged
+                                 # vocab_bias string (not this list) gets logged server-side
 
 
 @app.get("/models")
@@ -768,7 +773,7 @@ async def start_session(req: StartRequest):
     if session.vocab_bias:
         log.info(f"[session {session_id}] ASR vocab bias: {session.vocab_bias!r}")
     return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents],
-                          stt_backend=session.stt_backend)
+                          stt_backend=session.stt_backend, exa_vocab=session.exa_vocab)
 
 
 @app.websocket("/session/{session_id}/stream")
@@ -953,6 +958,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 await websocket.send_json({
                     "type":     "audio_end",
                     "agent_id": event.agent.agent_id,
+                    "trace":    event.trace,   # {} if this turn had no upstream trace
                 })
             elif event.kind == "interrupted":
                 await websocket.send_json({"type": "interrupted"})
@@ -961,10 +967,14 @@ async def stream_session(websocket: WebSocket, session_id: str):
         except Exception as e:
             log.error(f"WebSocket send error: {e}")
 
-    async def start_turn(prompt_text: str) -> asyncio.Task:
+    async def start_turn(prompt_text: str, trace: Trace | None = None) -> asyncio.Task:
         """Start a new turn as a background task, first waiting (briefly) for
         any still-unwinding previous turn so two turns never run concurrently
-        against the same session state."""
+        against the same session state. `trace` carries the mic/VAD/STT spans
+        already recorded for this utterance (barge-in/hands-free path) so
+        session.py's LLM/TTS spans land in the same trace; a typed "prompt"
+        message has no upstream audio and passes None — handle_prompt starts
+        a fresh trace of its own in that case."""
         nonlocal active_turn_task
         if active_turn_task is not None and not active_turn_task.done():
             session.interrupt()
@@ -975,7 +985,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                             f"starting the next turn anyway")
             except Exception as e:
                 log.error(f"Session {session_id}: previous turn raised during wind-down: {e}")
-        active_turn_task = asyncio.create_task(session.handle_prompt(prompt_text, on_event))
+        active_turn_task = asyncio.create_task(session.handle_prompt(prompt_text, on_event, trace=trace))
         return active_turn_task
 
     async def handle_mic_frame(data: dict):
@@ -1146,10 +1156,23 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 # mic_frames processed, no "interrupt" message handled, nothing
                 # — for however long that one call took. A backgrounded task lets
                 # the receive loop stay responsive regardless of how long this runs.
-                asyncio.create_task(_finalize_barge_in(pcm, utt_seed_bytes, utt_during_playback))
+                # Snapshot the onset timestamp now — buffering_started_at gets
+                # reset on the very next utterance's "start" event, and this
+                # finalize runs as a background task that could still be
+                # pending when that happens.
+                asyncio.create_task(_finalize_barge_in(pcm, utt_seed_bytes, utt_during_playback, buffering_started_at))
 
-    async def _finalize_barge_in(pcm: bytes, seed_bytes: int, during_playback: bool):
+    async def _finalize_barge_in(pcm: bytes, seed_bytes: int, during_playback: bool, t_onset: float):
         nonlocal barge_in_ducked, voice_embedding, active_turn_task
+
+        # One trace per utterance, anchored at VAD speech-onset (not "now") so
+        # the mic/VAD span below reflects the full listen window rather than
+        # starting at 0. Mic capture and VAD are one combined span here — the
+        # frontend streams raw frames continuously and Silero just watches
+        # them; there's no separately-timed "mic" stage distinct from VAD in
+        # this architecture, so splitting them would be cosmetic, not honest.
+        trace = Trace(t0=t_onset)
+        trace.record("mic+vad", t_onset, time.monotonic())
 
         async def _resume_paused_playback():
             # The utterance produced no new turn — un-pause whatever the onset
@@ -1191,10 +1214,11 @@ async def stream_session(websocket: WebSocket, session_id: str):
             return
 
         try:
-            transcript = await asyncio.wait_for(
-                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend),
-                timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
-            )
+            with trace.span("stt", backend=session.stt_backend or "whisper"):
+                transcript = await asyncio.wait_for(
+                    loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend),
+                    timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
+                )
         except asyncio.TimeoutError:
             log.warning(f"[session {session_id}] barge-in transcription timed out "
                         f"after {BARGE_IN_FINALIZE_TIMEOUT_SEC:.0f}s, dropping this utterance")
@@ -1239,7 +1263,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
             barge_in_ducked = False
             log.info(f"🔴 [session {session_id}] BARGE-IN confirmed — canceling in-flight generation")
             await send_barge_in()
-        active_turn_task = await start_turn(transcript)
+        active_turn_task = await start_turn(transcript, trace=trace)
 
     async def finalize_dictation(reason: str):
         nonlocal dictation_active, dictation_buffer
@@ -1328,7 +1352,12 @@ async def stream_session(websocket: WebSocket, session_id: str):
                     session.agents, extra_terms=session.user_vocab + session.exa_vocab
                 )
                 log.info(f"[session {session_id}] vocab updated live: {session.vocab_bias!r}")
-                await websocket.send_json({"type": "vocab_updated", "vocab_bias": session.vocab_bias})
+                await websocket.send_json({
+                    "type": "vocab_updated",
+                    "vocab_bias": session.vocab_bias,
+                    "exa_vocab": session.exa_vocab,   # unchanged by this edit, but the client
+                                                       # never learned it in the first place — see StartResponse
+                })
             elif msg_type == "set_stt_backend":
                 # Live STT backend switch — session.stt_backend is read fresh on
                 # every _transcribe_pcm_f32 call, so this takes effect starting

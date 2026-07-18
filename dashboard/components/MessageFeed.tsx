@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { Message, Agent } from "@/app/page";
 import { TOOL_ICONS } from "@/components/ToolsBar";
+import TraceWaterfall from "@/components/TraceWaterfall";
 
 const TOOL_LABELS: Record<string, string> = {
   web_search: "Searching the web",
@@ -156,6 +157,8 @@ function AgentMessage({ msg }: { msg: Message }) {
         >
           {msg.text}
         </div>
+
+        {msg.trace && <TraceWaterfall trace={msg.trace} />}
       </div>
     </div>
   );
