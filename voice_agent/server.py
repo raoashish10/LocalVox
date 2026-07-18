@@ -133,18 +133,23 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger(__name__)
 
 MAX_BARGE_IN_BUFFER_SEC = 8.0   # force-finalize a barge-in utterance if VAD never sees trailing silence
-BARGE_IN_FINALIZE_TIMEOUT_SEC = 12.0   # cap on how long we WAIT for speaker-embedding +
-                                 # transcription on one utterance before giving up and moving on.
-                                 # These run on the single-worker _whisper_executor and are
-                                 # individually fast in isolation (sub-second to a few seconds
-                                 # measured), but a real production hang was observed taking 100+
-                                 # seconds on live mic audio that couldn't be reproduced with
-                                 # synthetic test audio. NOTE: this bounds how long the *session*
-                                 # waits, not the underlying thread — Python can't force-kill a
-                                 # running thread, so a call that times out here keeps running on
-                                 # the executor's one worker in the background and still occupies
-                                 # it until it organically finishes; this stops the user from being
-                                 # stuck in silence, it doesn't free the executor early.
+STT_EXECUTOR_TIMEOUT_SEC = 12.0   # cap on how long we WAIT for any single-worker-executor call
+                                 # (speaker-embedding, transcription, dictation, the /transcribe REST
+                                 # endpoint) before giving up on THAT call. These are individually
+                                 # fast in isolation (sub-second to a few seconds measured), but a
+                                 # real production hang was observed taking 100+ seconds on live mic
+                                 # audio that couldn't be reproduced with synthetic test audio.
+                                 # Every one of these calls shares ONE single-worker executor
+                                 # (_whisper_executor) — Python can't force-kill a running thread, so
+                                 # a call that times out here would normally leave that worker
+                                 # permanently blocked on the hung task, silently wedging every
+                                 # subsequent call (from every session) behind it forever, each
+                                 # timing out in turn with no recovery short of a process restart —
+                                 # this was observed live. _recycle_whisper_executor() is the actual
+                                 # fix: on a timeout, the wedged executor is abandoned (its stuck
+                                 # thread leaks, since it can't be killed) and a fresh one takes over
+                                 # for all future submissions, so a hang costs one bad utterance, not
+                                 # the rest of the process's life.
 MIN_BARGE_IN_SPEECH_MS = 350    # confirmed-speech duration required before an in-flight turn is
                                  # actually interrupted — filters out brief blips (e.g. the mic
                                  # picking up the agent's own TTS onset) that VAD's own onset
@@ -187,6 +192,18 @@ MAX_DICTATION_BUFFER_SEC = 15.0         # auto-finalize if the mic is left open 
 # compute, and its single worker naturally serializes transcriptions so
 # partials can't pile up and thrash CPU either.
 _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
+
+
+def _recycle_whisper_executor() -> None:
+    """Call after any STT_EXECUTOR_TIMEOUT_SEC timeout (see its docstring for why
+    this is necessary, not optional): abandons the current single-worker executor
+    — whose one thread is presumed permanently stuck on the call that just timed
+    out — and swaps in a fresh one for every future submission. The old thread
+    leaks (Python has no way to force-kill a running thread) but, once nothing is
+    submitted to its pool anymore, it can no longer block anything else."""
+    global _whisper_executor
+    _whisper_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="whisper")
+    log.warning("[whisper_executor] recycled after a hung task; a stuck worker thread is now abandoned")
 
 
 # Pre-roll ring byte budget: float32 (4 bytes) @ 16kHz. Trimmed to this on every mic frame.
@@ -287,11 +304,19 @@ def _warm_models():
     def _load_stt():
         if STT_BACKEND == "mlx-whisper":
             try:
+                # 60s, not STT_EXECUTOR_TIMEOUT_SEC (12s): MLX kernel compilation on
+                # a genuinely cold start can itself take close to 10s, so the tight
+                # per-utterance bound would false-positive here. .result(timeout=...)
+                # raises concurrent.futures.TimeoutError (caught below by the broad
+                # except) if this warmup call is truly stuck rather than just slow —
+                # if warmup itself wedges the executor's one worker, EVERY real
+                # request queues behind it before the server has served anything.
                 _whisper_executor.submit(_transcribe_mlx_whisper,
-                                          np.zeros(VAD_SAMPLE_RATE, dtype=np.float32), "").result()
+                                          np.zeros(VAD_SAMPLE_RATE, dtype=np.float32), "").result(timeout=60.0)
                 log.info("[warmup] mlx-whisper ready")
                 return
             except Exception as e:
+                _recycle_whisper_executor()
                 # A WARMUP failure means the model/dep itself is broken (missing
                 # mlx-whisper, failed weight download) — won't self-heal by
                 # retrying in 30s, so disable for this process's lifetime.
@@ -733,8 +758,18 @@ async def transcribe(audio: UploadFile = File(...)):
 
         # Off the event loop and off Whisper's own dedicated executor — a
         # direct call here previously blocked every other request (WS turns,
-        # VAD frames, everything) for the full transcription duration.
-        text = await asyncio.get_event_loop().run_in_executor(_whisper_executor, _run)
+        # VAD frames, everything) for the full transcription duration. Bounded
+        # by STT_EXECUTOR_TIMEOUT_SEC too — an unbounded await here would hang
+        # this HTTP response forever if the shared executor is ever stuck (see
+        # _recycle_whisper_executor).
+        try:
+            text = await asyncio.wait_for(
+                asyncio.get_event_loop().run_in_executor(_whisper_executor, _run),
+                timeout=STT_EXECUTOR_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            _recycle_whisper_executor()
+            raise HTTPException(status_code=504, detail="Transcription timed out")
         elapsed = (time.perf_counter() - t0) * 1000
         log.info(f"Whisper transcribed in {elapsed:.0f}ms: {text!r}")
         return {"text": text, "latency_ms": round(elapsed, 1)}
@@ -1114,13 +1149,14 @@ async def stream_session(websocket: WebSocket, session_id: str):
                         try:
                             text = await asyncio.wait_for(
                                 loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias, session.stt_backend),
-                                timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
+                                timeout=STT_EXECUTOR_TIMEOUT_SEC,
                             )
                             if text.strip():
                                 await _safe_send({"type": "partial_transcript", "text": text})
                         except asyncio.TimeoutError:
+                            _recycle_whisper_executor()
                             log.warning(f"[session {session_id}] barge-in partial transcription timed out "
-                                        f"after {BARGE_IN_FINALIZE_TIMEOUT_SEC:.0f}s, dropping this partial")
+                                        f"after {STT_EXECUTOR_TIMEOUT_SEC:.0f}s, dropping this partial")
                         except Exception as e:
                             log.error(f"[session {session_id}] barge-in partial transcription error: {e}")
                         finally:
@@ -1149,7 +1185,7 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 # Speaker-embedding + transcription run on the single-worker
                 # _whisper_executor and are usually fast, but a real hang was
                 # observed taking 100+ seconds on live mic audio (see
-                # BARGE_IN_FINALIZE_TIMEOUT_SEC). Backgrounding this instead of
+                # STT_EXECUTOR_TIMEOUT_SEC). Backgrounding this instead of
                 # awaiting it inline is the actual fix for that: handle_mic_frame
                 # is awaited straight from the WS receive loop, so awaiting a
                 # slow finalize here would freeze the ENTIRE session — no new
@@ -1194,11 +1230,12 @@ async def stream_session(websocket: WebSocket, session_id: str):
         try:
             candidate = await asyncio.wait_for(
                 loop.run_in_executor(_whisper_executor, speaker_id.embed, embed_pcm),
-                timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
+                timeout=STT_EXECUTOR_TIMEOUT_SEC,
             )
         except asyncio.TimeoutError:
+            _recycle_whisper_executor()
             log.warning(f"[session {session_id}] speaker-embedding timed out "
-                        f"after {BARGE_IN_FINALIZE_TIMEOUT_SEC:.0f}s, dropping this utterance")
+                        f"after {STT_EXECUTOR_TIMEOUT_SEC:.0f}s, dropping this utterance")
             await _resume_paused_playback()
             return
 
@@ -1217,11 +1254,12 @@ async def stream_session(websocket: WebSocket, session_id: str):
             with trace.span("stt", backend=session.stt_backend or "whisper"):
                 transcript = await asyncio.wait_for(
                     loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend),
-                    timeout=BARGE_IN_FINALIZE_TIMEOUT_SEC,
+                    timeout=STT_EXECUTOR_TIMEOUT_SEC,
                 )
         except asyncio.TimeoutError:
+            _recycle_whisper_executor()
             log.warning(f"[session {session_id}] barge-in transcription timed out "
-                        f"after {BARGE_IN_FINALIZE_TIMEOUT_SEC:.0f}s, dropping this utterance")
+                        f"after {STT_EXECUTOR_TIMEOUT_SEC:.0f}s, dropping this utterance")
             await _resume_paused_playback()
             return
 
@@ -1270,7 +1308,21 @@ async def stream_session(websocket: WebSocket, session_id: str):
         dictation_active = False
         pcm = bytes(dictation_buffer)
         dictation_buffer = bytearray()
-        text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend)
+        # Awaited directly from the WS receive loop (via handle_dictation_frame /
+        # dictation_stop) — an unbounded hang here would freeze this session's
+        # entire connection, not just dictation. Bounded + self-healing for the
+        # same reason as the barge-in paths (see STT_EXECUTOR_TIMEOUT_SEC).
+        try:
+            text = await asyncio.wait_for(
+                loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm, session.vocab_bias, session.stt_backend),
+                timeout=STT_EXECUTOR_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError:
+            _recycle_whisper_executor()
+            log.warning(f"[session {session_id}] dictation transcription timed out "
+                        f"after {STT_EXECUTOR_TIMEOUT_SEC:.0f}s, dropping this result")
+            await _safe_send({"type": "dictation_result", "text": ""})
+            return
         log.info(f"[session {session_id}] dictation result ({reason}): '{text}'")
         await _safe_send({"type": "dictation_result", "text": text})
 
@@ -1304,9 +1356,16 @@ async def stream_session(websocket: WebSocket, session_id: str):
         async def _run_partial():
             nonlocal dictation_partial_inflight
             try:
-                text = await loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias, session.stt_backend)
+                text = await asyncio.wait_for(
+                    loop.run_in_executor(_whisper_executor, _transcribe_pcm_f32, pcm_snapshot, session.vocab_bias, session.stt_backend),
+                    timeout=STT_EXECUTOR_TIMEOUT_SEC,
+                )
                 if text.strip() and websocket.client_state == WebSocketState.CONNECTED:
                     await websocket.send_json({"type": "partial_transcript", "text": text})
+            except asyncio.TimeoutError:
+                _recycle_whisper_executor()
+                log.warning(f"[session {session_id}] dictation partial transcription timed out "
+                            f"after {STT_EXECUTOR_TIMEOUT_SEC:.0f}s, dropping this partial")
             except Exception as e:
                 # Benign race: the client can disconnect while a partial transcription
                 # from just before "dictation_stop" is still in flight.
