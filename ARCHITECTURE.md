@@ -4,16 +4,19 @@
   backend → speech detection, transcription, LLM reasoning, TTS → audio
   streamed back while the LLM is still generating.
 - Local inference is the default and the differentiator (faster-whisper /
-  mlx-whisper for STT, Kokoro / Piper for TTS — no network hop).
-- STT and TTS are both pluggable per session down to a cloud backend
-  (Deepgram, Cartesia) — specifically so local-vs-cloud latency/accuracy can
-  be benchmarked head-to-head, not just asserted.
+  mlx-whisper for STT, an MLX model for LLM reasoning, Kokoro / Piper for
+  TTS — no network hop).
+- STT, LLM, and TTS are all pluggable per session down to a cloud backend
+  (Deepgram, Claude Haiku, Cartesia) — specifically so local-vs-cloud
+  latency/accuracy/quality can be benchmarked head-to-head, not just
+  asserted.
 - Focus: inference-path latency and correctness under real conversational
   conditions (interruptions, noise, multiple speakers, brand vocab) — not a
   chat UI with a mic bolted on.
 
-Stack: FastAPI + WebSocket · LangGraph + Claude Haiku · faster-whisper / mlx-whisper /
-Deepgram · Kokoro / Piper / Cartesia · Silero VAD · Resemblyzer · Next.js.
+Stack: FastAPI + WebSocket · LangGraph + MLX (local) / Claude Haiku (cloud) ·
+faster-whisper / mlx-whisper / Deepgram · Kokoro / Piper / Cartesia ·
+Silero VAD · Resemblyzer · Next.js.
 
 ---
 
@@ -23,7 +26,7 @@ Deepgram · Kokoro / Piper / Cartesia · Silero VAD · Resemblyzer · Next.js.
 flowchart TD
     A["Browser mic<br/>16kHz PCM · single WebSocket"] --> B["Silero VAD<br/>speech onset / offset, inline"]
     B --> C["STT<br/>faster-whisper / mlx-whisper / Deepgram"]
-    C --> D["LangGraph agent<br/>Claude Haiku · streamed · shared memory"]
+    C --> D["LangGraph agent<br/>MLX (local) / Claude Haiku (cloud) · streamed · shared memory"]
     D --> E["TTS<br/>Kokoro / Piper / Cartesia, streamed"]
     E --> F["Browser playback<br/>Web Audio · sample-accurate scheduling"]
 
@@ -182,6 +185,22 @@ flowchart TD
 
 ## 6. Multi-agent orchestration
 
+- **Pluggable LLM backends, chosen per session** (`llm.py`), same pattern as
+  STT/TTS: `local` (default) runs a quantized instruct model on-device via
+  MLX (`LOCAL_LLM_MODEL`, default `Qwen2.5-7B-Instruct-4bit` — its chat
+  template supports tool calling out of the box); `claude` calls Claude
+  Haiku (cloud), kept as the quality/tool-calling reference and an explicit
+  opt-in. Both backends implement the same `stream_chat()` contract — raw
+  text deltas via a callback, a final result whose content blocks are in
+  Anthropic's `{"type": "text"/"tool_use", ...}` shape — so `agent.py`'s
+  sentence-chunking, tool-calling loop, and the LangGraph checkpointer never
+  need to know which backend ran a given turn. Live-switchable per session
+  via `set_llm_backend`, no restart, independent per session (`GET
+  /llm_backends` reports live usability the same way `/stt_backends` does).
+  The local backend parses `<tool_call>{...}</tool_call>` tags out of the
+  raw token stream into `tool_use` blocks (Qwen's tool-calling convention),
+  holding back only enough trailing characters to keep a split tag from
+  ever leaking into spoken text.
 - Sessions can run multiple agents with distinct personas (`agent_factory.py`,
   `orchestrator.py`). Turns route to matching agent(s) (`router.py`,
   LLM-based classification) — skipped entirely with exactly one agent
@@ -320,11 +339,15 @@ make install   # venv + backend deps + frontend deps
 make dev       # backend (:8000) + frontend (:3000) together
 ```
 
-- Requires `ANTHROPIC_API_KEY` (and optionally `EXA_API_KEY` for web
-  search / vocab bias enrichment) in a repo-root `.env`.
+- No API key is required by default — `LLM_BACKEND` defaults to `local`
+  (MLX, Apple Silicon only). `ANTHROPIC_API_KEY` is only needed to use the
+  `claude` LLM backend (and optionally `EXA_API_KEY` for web search / vocab
+  bias enrichment) — put it in a repo-root `.env`.
 - Optional cloud backends, purely additive — any session can still choose
-  the local default: `DEEPGRAM_API_KEY` unlocks `deepgram` STT,
-  `CARTESIA_API_KEY` unlocks `cartesia` TTS.
-- `STT_BACKEND` (`whisper` / `mlx-whisper` / `deepgram`) sets the
-  process-wide default a new session starts with; any session can override
-  it live via the STT selector (§3).
+  the local default: `ANTHROPIC_API_KEY` unlocks `claude` LLM,
+  `DEEPGRAM_API_KEY` unlocks `deepgram` STT, `CARTESIA_API_KEY` unlocks
+  `cartesia` TTS.
+- `LLM_BACKEND` (`local` / `claude`) sets the process-wide default; `STT_BACKEND`
+  (`whisper` / `mlx-whisper` / `deepgram`) likewise. Both are per-session
+  overridable live via their respective selectors (§3, §6). `LOCAL_LLM_MODEL`
+  overrides the local backend's MLX model (default `Qwen2.5-7B-Instruct-4bit`).

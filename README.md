@@ -7,8 +7,8 @@ APIs in the loop. The focus is inference-path latency and correctness under real
 conversational conditions (interruptions, background noise, multiple speakers), not
 just a chat UI with a mic bolted on.
 
-**Stack:** FastAPI + WebSocket · LangGraph + Claude Haiku · faster-whisper / Parakeet
-MLX · Kokoro / Piper · Silero VAD · Resemblyzer · Next.js.
+**Stack:** FastAPI + WebSocket · LangGraph + MLX (local) / Claude Haiku (cloud) ·
+faster-whisper / Parakeet MLX · Kokoro / Piper · Silero VAD · Resemblyzer · Next.js.
 
 See **[ARCHITECTURE.md](ARCHITECTURE.md)** for the full technical write-up: sentence-chunked
 streaming, barge-in, speaker verification, multi-agent orchestration, and the WebSocket
@@ -27,8 +27,10 @@ protocol.
   person in the room can't hijack the session.
 - **Multi-agent.** Sessions can run several agents with distinct personas, routed by
   intent, sharing a running memory and awareness of each other's answers.
-- **Local inference.** STT (faster-whisper / Parakeet MLX), TTS (Kokoro / Piper), and
-  VAD (Silero) all run on-device — only the LLM call goes over the network.
+- **Local inference, LLM included.** STT (faster-whisper / Parakeet MLX), LLM
+  reasoning (MLX, default), TTS (Kokoro / Piper), and VAD (Silero) all run
+  on-device by default — no network hop. Cloud backends (Claude Haiku, Deepgram,
+  Cartesia) are pluggable per session for benchmarking local vs. cloud.
 
 ## Running locally
 
@@ -37,5 +39,7 @@ make install   # venv + backend deps + frontend deps
 make dev       # backend (:8000) + frontend (:3000) together
 ```
 
-Requires `ANTHROPIC_API_KEY` (and optionally `EXA_API_KEY` for web search) in a
-repo-root `.env`.
+No API key is required by default (`LLM_BACKEND=local` runs an MLX model
+on-device, Apple Silicon only). `ANTHROPIC_API_KEY` (and optionally
+`EXA_API_KEY` for web search) in a repo-root `.env` unlocks the `claude` LLM
+backend.

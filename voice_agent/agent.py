@@ -13,18 +13,18 @@ Tool calling: the model can call web_search / get_current_datetime /
 calculator mid-turn (see tools.py). This is the standard
 LangGraph tool-calling
 shape — call_model -> conditional edge -> tools -> back to call_model —
-built against the raw Anthropic SDK (tool schemas converted from
-LangChain @tool functions) rather than the langchain_anthropic chat
-model wrapper, to avoid pulling in an extra dependency this close to a
-demo.
+built against llm.py's pluggable-backend stream_chat() (tool schemas
+converted from LangChain @tool functions into Anthropic's shape) rather
+than the langchain_anthropic chat model wrapper, to avoid pulling in an
+extra dependency and to keep the local/cloud LLM swap (see llm.py) working
+uniformly regardless of which backend actually runs the turn.
 
 Cancellation: call_model streams the response instead of using a single
-blocking create() call, and checks a cancel_event (passed via
-config["configurable"], not graph state — see AgentState) between stream
-events. If it's set (barge-in fired mid-generation), the stream is closed
-immediately and the node returns a "canceled" result instead of text —
-this is what lets a barge-in actually tear down the in-flight Anthropic
-request instead of just ignoring its result once it eventually finishes.
+blocking call, and checks a cancel_event (passed via config["configurable"],
+not graph state — see AgentState) between stream events/tokens. If it's set
+(barge-in fired mid-generation), the backend tears down its in-flight
+request (HTTP connection for the cloud backend, generation loop for the
+local one) and the node returns a "canceled" result instead of text.
 
 Sentence-chunked streaming: call_model also splits the streaming text into
 complete sentences as they arrive (see _split_sentences) and fires an
@@ -37,7 +37,6 @@ response".
 """
 
 import logging
-import os
 import re
 import threading
 import time
@@ -48,12 +47,12 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph, END, START
 from langgraph.graph.message import add_messages
 
+import llm
 from agent_factory import AgentConfig
 from tools import TOOLS_BY_NAME, ANTHROPIC_TOOL_SCHEMAS
 
 log = logging.getLogger(__name__)
 
-CLAUDE_MODEL = "claude-haiku-4-5-20251001"
 MAX_TOOL_HOPS = 2   # bounds the call_model <-> tools loop for one turn
 
 
@@ -92,20 +91,6 @@ def _split_sentences(buffer: str) -> tuple[list[str], str]:
             chunks.append(chunk)
         start = end
     return chunks, buffer[start:]
-
-
-def _clean_content_block(block) -> dict:
-    """Anthropic response content blocks (TextBlock/ToolUseBlock) carry
-    response-only fields (e.g. "parsed_output") that .model_dump() includes
-    but the messages input schema rejects. Round-tripping a block straight
-    back into the next request's "messages" then 400s with something like
-    "messages.N.content.0.text.parsed_output: Extra inputs are not
-    permitted" — so keep only the fields the input schema actually accepts."""
-    if block.type == "text":
-        return {"type": "text", "text": block.text}
-    if block.type == "tool_use":
-        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
-    return block.model_dump()
 
 
 def _text_of(content) -> str:
@@ -225,22 +210,16 @@ def build_agent(agent_config: AgentConfig, checkpointer=None, team: list[AgentCo
     agent (via the system prompt, see _team_context_block) that it shares
     the conversation with named teammates."""
 
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-    if not api_key:
-        raise ValueError("ANTHROPIC_API_KEY not set")
-
     team_block = _team_context_block(agent_config, team)
 
     def call_model(state: AgentState, config: RunnableConfig) -> dict:
-        from anthropic import Anthropic
-        client = Anthropic(api_key=api_key)
-
         configurable = config.get("configurable", {})
         cancel_event: threading.Event | None = configurable.get("cancel_event")
         if cancel_event is not None and cancel_event.is_set():
             log.info(f"[{agent_config.name}] skipping LLM call — already canceled")
             return {"canceled": True}
 
+        llm_backend = configurable.get("llm_backend") or llm.LLM_BACKEND
         on_text_chunk = configurable.get("on_text_chunk")
 
         def _emit_chunk(chunk: str):
@@ -274,33 +253,26 @@ def build_agent(agent_config: AgentConfig, checkpointer=None, team: list[AgentCo
         anthropic_msgs = _to_anthropic_messages(state["messages"], agent_config.name)
 
         t0 = time.perf_counter()
-        canceled = False
-        final_message = None
         text_buffer = ""
+
+        def _on_text_delta(delta: str):
+            nonlocal text_buffer
+            text_buffer += delta
+            chunks, text_buffer = _split_sentences(text_buffer)
+            for chunk in chunks:
+                _emit_chunk(chunk)
+
         try:
-            with client.messages.stream(
-                model=CLAUDE_MODEL,
-                max_tokens=200,
+            result = llm.stream_chat(
+                llm_backend,
                 system=system,
                 messages=anthropic_msgs,
                 tools=ANTHROPIC_TOOL_SCHEMAS,
-            ) as stream:
-                for event in stream:
-                    if cancel_event is not None and cancel_event.is_set():
-                        canceled = True
-                        break
-                    if event.type == "text":
-                        text_buffer += event.text
-                        chunks, text_buffer = _split_sentences(text_buffer)
-                        for chunk in chunks:
-                            _emit_chunk(chunk)
-                if canceled:
-                    stream.close()   # tear down the HTTP connection now, don't let it run to completion
-                else:
-                    final_message = stream.get_final_message()
-                    _emit_chunk(text_buffer.strip())   # flush trailing partial sentence
+                on_text_delta=_on_text_delta,
+                cancel_event=cancel_event,
+            )
         except Exception as e:
-            log.error(f"[{agent_config.name}] LLM call failed: {e}")
+            log.error(f"[{agent_config.name}] LLM call failed (backend={llm_backend}): {e}")
             return {
                 "messages": [AIMessage(content="Sorry, I'm having trouble right now.")],
                 "response_text": "Sorry, I'm having trouble right now.",
@@ -309,27 +281,28 @@ def build_agent(agent_config: AgentConfig, checkpointer=None, team: list[AgentCo
 
         latency_ms = (time.perf_counter() - t0) * 1000
 
-        if canceled:
+        if result.canceled:
             log.info(f"[{agent_config.name}] LLM generation canceled mid-stream after {latency_ms:.0f}ms (barge-in)")
             return {"canceled": True, "latency_ms": state.get("latency_ms", 0.0) + latency_ms}
 
-        blocks = [_clean_content_block(b) for b in final_message.content]
+        _emit_chunk(text_buffer.strip())   # flush trailing partial sentence
+        blocks = result.blocks
         text = " ".join(b["text"] for b in blocks if b.get("type") == "text").strip()
 
-        result = {
+        result_state = {
             "messages": [AIMessage(content=blocks, name=agent_config.name)],
             "response_text": text,
             "latency_ms": state.get("latency_ms", 0.0) + latency_ms,
         }
 
-        if final_message.stop_reason == "tool_use":
+        if result.stop_reason == "tool_use":
             tool_names = [b["name"] for b in blocks if b.get("type") == "tool_use"]
-            log.info(f"[{agent_config.name}] LLM {latency_ms:.0f}ms -> tool_use: {tool_names}")
-            result["tool_hops"] = state.get("tool_hops", 0) + 1
+            log.info(f"[{agent_config.name}] LLM {latency_ms:.0f}ms ({llm_backend}) -> tool_use: {tool_names}")
+            result_state["tool_hops"] = state.get("tool_hops", 0) + 1
         else:
-            log.info(f"[{agent_config.name}] LLM {latency_ms:.0f}ms: '{text[:60]}…'")
+            log.info(f"[{agent_config.name}] LLM {latency_ms:.0f}ms ({llm_backend}): '{text[:60]}…'")
 
-        return result
+        return result_state
 
     def call_tools(state: AgentState, config: RunnableConfig) -> dict:
         configurable = config.get("configurable", {})

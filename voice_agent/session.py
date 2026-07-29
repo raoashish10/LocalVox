@@ -84,6 +84,10 @@ class MultiAgentSession:
         # kept "" here (rather than importing server.STT_BACKEND) purely to avoid
         # a circular import, since server.py already imports this module.
         self.stt_backend = ""
+        # Same pattern as stt_backend, for the LLM (see llm.py) — resolved to
+        # llm.LLM_BACKEND by server.py's start_session, live-switchable via
+        # "set_llm_backend".
+        self.llm_backend = ""
 
     def interrupt(self):
         self._stop_event.set()
@@ -219,7 +223,7 @@ class MultiAgentSession:
                 # everything said so far on this thread, and LangGraph's
                 # add_messages reducer appends this one onto it rather than
                 # replacing it.
-                with trace.span("llm", agent=agent.name):
+                with trace.span("llm", agent=agent.name, backend=self.llm_backend or "local"):
                     state = await loop.run_in_executor(None, self._graphs[agent.agent_id].invoke, {
                         "messages": [HumanMessage(content=user_msg)],
                         "memory_context": self._memory.context_block(),
@@ -239,6 +243,7 @@ class MultiAgentSession:
                             "cancel_event": stop_event,
                             "on_tool_start": on_tool_start,
                             "on_text_chunk": on_text_chunk,
+                            "llm_backend": self.llm_backend,
                         },
                     })
             finally:

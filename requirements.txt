@@ -19,6 +19,7 @@ sounddevice>=0.5.0
 soundfile>=0.12.0
 faster-whisper>=1.0.0   # default STT backend (STT_BACKEND=whisper) — truecased, hotword biasing
 mlx-whisper>=0.4.0; sys_platform == 'darwin'   # fast local STT (STT_BACKEND=mlx-whisper) — Apple Silicon only, no Windows/Linux wheels
+mlx-lm>=0.20.0; sys_platform == 'darwin'   # default local LLM backend (LLM_BACKEND=local) — Apple Silicon only, no Windows/Linux wheels
 kokoro>=0.9.0
 piper-tts>=1.4.0
 librosa>=0.10.0

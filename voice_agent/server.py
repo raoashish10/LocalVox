@@ -127,6 +127,7 @@ from tts import MODEL_META, get_model, default_voice, CLOUD_TTS_MODELS, OUTPUT_S
 from tools import TOOLS
 from vad import BargeInVAD, SAMPLE_RATE as VAD_SAMPLE_RATE
 import speaker_id
+import llm
 from tracing import Trace
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -343,6 +344,17 @@ def _warm_models():
         except Exception as e:
             log.warning(f"[warmup] speaker-id failed: {e}")
 
+    def _load_llm():
+        # Only the local backend has weights worth warming — "claude" is a
+        # cloud call, same reasoning as skipping CLOUD_TTS_MODELS above.
+        if llm.LLM_BACKEND != "local":
+            return
+        try:
+            llm._get_local_model()
+            log.info("[warmup] local LLM ready")
+        except Exception as e:
+            log.warning(f"[warmup] local LLM failed: {e}")
+
     for mid in MODEL_META:
         if mid in CLOUD_TTS_MODELS:
             continue   # cloud backend (Cartesia) — no local weights to warm, and warming = a paid call
@@ -350,6 +362,7 @@ def _warm_models():
     threading.Thread(target=_load_stt, daemon=True, name="warmup-stt").start()
     threading.Thread(target=_load_vad, daemon=True, name="warmup-vad").start()
     threading.Thread(target=_load_speaker_id, daemon=True, name="warmup-speaker-id").start()
+    threading.Thread(target=_load_llm, daemon=True, name="warmup-llm").start()
 
 
 # Whisper's well-documented failure mode: fed a near-silent or noisy buffer,
@@ -688,12 +701,17 @@ class StartRequest(BaseModel):
     # "" = use the process-wide STT_BACKEND default (see GET /stt_backends for
     # what's actually available). Also changeable live via "set_stt_backend".
     stt_backend: str = ""
+    # Same pattern as stt_backend, for the LLM ("local"/"claude"). "" = the
+    # process-wide llm.LLM_BACKEND default. Also changeable live via
+    # "set_llm_backend".
+    llm_backend: str = ""
 
 
 class StartResponse(BaseModel):
     session_id: str
     agents: list[dict]
     stt_backend: str
+    llm_backend: str
     exa_vocab: list[str] = []   # Exa-discovered terms from session start — the client
                                  # never otherwise learns these, since only the merged
                                  # vocab_bias string (not this list) gets logged server-side
@@ -710,6 +728,17 @@ async def list_models():
             "voices":      meta.voices,
         }
         for meta in MODEL_META.values()
+    ]
+
+
+@app.get("/llm_backends")
+async def list_llm_backends():
+    """Same reasoning as /stt_backends: report which LLM backends actually
+    work right now (MLX present for "local", ANTHROPIC_API_KEY set for
+    "claude") rather than a hardcoded list the UI could offer stale."""
+    return [
+        {"id": bid, "label": meta.label, "description": meta.description, "available": llm.is_available(bid)}
+        for bid, meta in llm.LLM_BACKEND_META.items()
     ]
 
 
@@ -791,6 +820,7 @@ async def start_session(req: StartRequest):
     # own cooldown/fallback handles that gracefully per-utterance rather than
     # rejecting the choice here.
     session.stt_backend = (req.stt_backend or STT_BACKEND).strip().lower()
+    session.llm_backend = (req.llm_backend or llm.LLM_BACKEND).strip().lower()
 
     # Resolve the ASR vocab bias ONCE here (network-bound: Exa + LLM), off the
     # event loop. Keep the user's typed terms and the Exa-discovered terms SPLIT
@@ -804,11 +834,13 @@ async def start_session(req: StartRequest):
     session.vocab_bias = build_vocab_bias(agents, extra_terms=session.user_vocab + session.exa_vocab)
 
     _sessions[session_id] = session
-    log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}, stt_backend={session.stt_backend!r}")
+    log.info(f"Session {session_id}: {[(a.name, a.model_id) for a in agents]}, "
+             f"stt_backend={session.stt_backend!r}, llm_backend={session.llm_backend!r}")
     if session.vocab_bias:
         log.info(f"[session {session_id}] ASR vocab bias: {session.vocab_bias!r}")
     return StartResponse(session_id=session_id, agents=[_agent_dict(a) for a in agents],
-                          stt_backend=session.stt_backend, exa_vocab=session.exa_vocab)
+                          stt_backend=session.stt_backend, llm_backend=session.llm_backend,
+                          exa_vocab=session.exa_vocab)
 
 
 @app.websocket("/session/{session_id}/stream")
@@ -1425,6 +1457,15 @@ async def stream_session(websocket: WebSocket, session_id: str):
                 session.stt_backend = data.get("backend", session.stt_backend).strip().lower()
                 log.info(f"[session {session_id}] STT backend changed to {session.stt_backend!r}")
                 await websocket.send_json({"type": "stt_backend_updated", "backend": session.stt_backend})
+            elif msg_type == "set_llm_backend":
+                # Live LLM backend switch — session.llm_backend is read fresh on
+                # every turn (see session.py's handle_prompt, passed through as
+                # configurable["llm_backend"]), so this takes effect starting
+                # with the very next prompt. No restart, no other session
+                # affected.
+                session.llm_backend = data.get("backend", session.llm_backend).strip().lower()
+                log.info(f"[session {session_id}] LLM backend changed to {session.llm_backend!r}")
+                await websocket.send_json({"type": "llm_backend_updated", "backend": session.llm_backend})
             elif msg_type == "interrupt":
                 session.interrupt()
     except WebSocketDisconnect:

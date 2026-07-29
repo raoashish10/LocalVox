@@ -46,6 +46,7 @@ export type Message = {
 };
 
 export type SttBackendInfo = { id: string; label: string; description: string; available: boolean };
+export type LlmBackendInfo = { id: string; label: string; description: string; available: boolean };
 
 export type SessionState = "defining" | "starting" | "ready" | "thinking" | "speaking" | "error";
 export type MicState = "idle" | "listening" | "transcribing";
@@ -58,6 +59,7 @@ export type SessionEntry = {
   exaVocab: string[];      // Exa-discovered terms seeded from vocab, read-only — set at session
                            // start and refreshed (unchanged) on every "vocab_updated" ack
   sttBackend: string;      // active STT backend for this session ("" until /session/start resolves it)
+  llmBackend: string;      // active LLM backend for this session ("" until /session/start resolves it)
   agents: Agent[];
   messages: Message[];
   state: SessionState;
@@ -83,6 +85,7 @@ function makeSession(name: string, agentDefs: AgentDef[], vocab: string): Sessio
     vocab,
     exaVocab: [],
     sttBackend: "",
+    llmBackend: "",
     agents: [],
     messages: [],
     state: "defining",
@@ -105,17 +108,20 @@ export default function Home() {
   const [tools, setTools] = useState<ToolInfo[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [sttBackends, setSttBackends] = useState<SttBackendInfo[]>([]);
+  const [llmBackends, setLlmBackends] = useState<LlmBackendInfo[]>([]);
 
-  // Tools, TTS models, and STT backends are all global (every session shares
-  // the same registry/available-backends), so fetch once. Both /models and
-  // /stt_backends are the source of truth for what's ACTUALLY usable
-  // server-side (checking real deps/API keys) — a hardcoded frontend copy of
-  // either previously went stale exactly once already (the TTS model
-  // dropdown), so this list is never duplicated locally again.
+  // Tools, TTS models, STT backends, and LLM backends are all global (every
+  // session shares the same registry/available-backends), so fetch once.
+  // /models, /stt_backends, and /llm_backends are all the source of truth
+  // for what's ACTUALLY usable server-side (checking real deps/API keys) —
+  // a hardcoded frontend copy of any of them previously went stale exactly
+  // once already (the TTS model dropdown), so none is ever duplicated
+  // locally again.
   useEffect(() => {
     fetch(`${API}/tools`).then((r) => r.json()).then(setTools).catch(() => {});
     fetch(`${API}/models`).then((r) => r.json()).then(setModels).catch(() => {});
     fetch(`${API}/stt_backends`).then((r) => r.json()).then(setSttBackends).catch(() => {});
+    fetch(`${API}/llm_backends`).then((r) => r.json()).then(setLlmBackends).catch(() => {});
   }, []);
 
   // Per-session refs — keyed by session id
@@ -351,6 +357,7 @@ export default function Home() {
         body: JSON.stringify({
           agents: session.agentDefs, session_name: session.name,
           vocab: session.vocab, stt_backend: session.sttBackend,
+          llm_backend: session.llmBackend,
         }),
       });
       if (!res.ok) throw new Error(await res.text());
@@ -365,7 +372,7 @@ export default function Home() {
 
       updateSession(session.id, {
         agents, backendId: data.session_id, sttBackend: data.stt_backend,
-        exaVocab: data.exa_vocab ?? [],
+        llmBackend: data.llm_backend, exaVocab: data.exa_vocab ?? [],
       });
 
       const ws = new WebSocket(`ws://localhost:8000/session/${data.session_id}/stream`);
@@ -615,6 +622,14 @@ export default function Home() {
     }
   }, []);
 
+  const changeLlmBackend = useCallback((sessionId: string, backend: string) => {
+    setSessions((prev) => prev.map((s) => s.id === sessionId ? { ...s, llmBackend: backend } : s));
+    const ws = wsRefs.current[sessionId];
+    if (ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "set_llm_backend", backend }));
+    }
+  }, []);
+
   const sendPrompt = useCallback((sessionId: string, text: string) => {
     const ws = wsRefs.current[sessionId];
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -747,7 +762,12 @@ export default function Home() {
             {/* Prompt */}
             {(isReady || active.state === "thinking" || active.state === "speaking") && (
               <div className="shrink-0 border-t border-gray-800 px-6 py-4 space-y-2">
-                <div className="flex justify-end">
+                <div className="flex justify-end gap-2">
+                  <LlmBackendSelector
+                    value={active.llmBackend}
+                    options={llmBackends}
+                    onChange={(backend) => changeLlmBackend(active.id, backend)}
+                  />
                   <SttBackendSelector
                     value={active.sttBackend}
                     options={sttBackends}
@@ -846,6 +866,31 @@ function KeywordEditor({ value, exaVocab, onChange }: { value: string; exaVocab:
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// LLM backend toggle — session-level, same shape as SttBackendSelector below.
+// Options come from GET /llm_backends, never hardcoded here, for the same
+// staleness reason.
+function LlmBackendSelector({ value, options, onChange }:
+    { value: string; options: LlmBackendInfo[]; onChange: (backend: string) => void }) {
+  if (options.length === 0) return null;
+  return (
+    <div className="flex items-center gap-2 shrink-0">
+      <span className="text-[11px] font-medium text-gray-500 uppercase tracking-wider">LLM</span>
+      <select
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        title="LLM reasoning backend for this session"
+        className="text-xs bg-gray-900 border border-gray-700 focus:border-indigo-500/60 rounded-lg px-2 py-1.5 text-gray-100 focus:outline-none transition-colors cursor-pointer"
+      >
+        {options.map((o) => (
+          <option key={o.id} value={o.id} disabled={!o.available} title={o.description}>
+            {o.label}{!o.available ? " (unavailable)" : ""}
+          </option>
+        ))}
+      </select>
     </div>
   );
 }
